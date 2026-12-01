@@ -32,6 +32,9 @@ interface Payslip {
   year: number;
   working_days: number;
   present_days: number;
+  full_days?: number | string | null;
+  half_days?: number | null;
+  lop_days?: number | string | null;
   earnings: Record<string, number>;
   deductions: Record<string, number>;
   gross_salary: number;
@@ -373,6 +376,9 @@ const Payroll = () => {
         year:         payslip.year,
         working_days: payslip.working_days,
         present_days: payslip.present_days,
+        full_days:    payslip.full_days,
+        half_days:    payslip.half_days,
+        lop_days:     payslip.lop_days,
         earnings:     payslip.earnings  as Record<string, number>,
         deductions:   payslip.deductions as Record<string, number>,
         net_salary:   Number(payslip.net_salary),

@@ -209,7 +209,7 @@ export async function POST(req: NextRequest) {
       // Working days start from the joining date for mid-period joiners, so
       // days before they joined are never LOP.
       const empShiftGroup = employee.shift_group as { weekly_offs: number[]; off_day_rules: OffDayRule[] | null } | null
-      const { lopDays, effectivePresentDays, preJoinDays } = computePeriodLop({
+      const { lopDays, effectivePresentDays, preJoinDays, fullDays, halfDays } = computePeriodLop({
         periodStart: monthStart,
         periodEnd: monthEnd,
         dateOfJoining: employee.date_of_joining,
@@ -324,6 +324,9 @@ export async function POST(req: NextRequest) {
         update: {
           working_days: periodCalendarDays,
           present_days: effectivePresentDays,
+          full_days: fullDays,
+          half_days: halfDays,
+          lop_days: lopDays,
           earnings,
           deductions: empDeductions,
           gross_salary: grossSalary,
@@ -343,6 +346,9 @@ export async function POST(req: NextRequest) {
           year: run.year,
           working_days: periodCalendarDays,
           present_days: effectivePresentDays,
+          full_days: fullDays,
+          half_days: halfDays,
+          lop_days: lopDays,
           earnings,
           deductions: empDeductions,
           gross_salary: grossSalary,

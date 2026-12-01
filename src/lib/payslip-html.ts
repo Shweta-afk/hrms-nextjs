@@ -43,6 +43,10 @@ export interface PayslipData {
   year: number
   working_days: number
   present_days: number
+  // Saved at payroll time; null/undefined on older payslips (then estimated)
+  full_days?: number | string | null
+  half_days?: number | null
+  lop_days?: number | string | null
   earnings: Record<string, number>
   deductions: Record<string, number>
   net_salary: number
@@ -87,17 +91,22 @@ export function buildPayslipHtml(
   const emp       = payslip.employee
   const monthLabel = `${MONTH_NAMES[payslip.month - 1]} ${payslip.year}`
   const presentDays = Number(payslip.present_days)
-  const fullDays    = Math.floor(presentDays)
-  const halfDays    = Math.round((presentDays % 1) * 2)   // 0.5 → 1 half-day event
+  // Use the counts payroll saved. Older payslips don't have them, so fall back
+  // to splitting present_days (which can't see an even number of half days).
+  const hasCounts   = payslip.full_days != null && payslip.half_days != null
+  const fullDays    = hasCounts ? Number(payslip.full_days) : Math.floor(presentDays)
+  const halfDays    = hasCounts ? Number(payslip.half_days) : Math.round((presentDays % 1) * 2)
 
   // LOP days: derive from the stored Loss of Pay deduction amount and the daily rate
   // (gross / calendar days). This is accurate regardless of shift patterns.
   const deductionsObj = payslip.deductions as Record<string, number>
   const lopAmount     = deductionsObj['Loss of Pay'] ?? 0
   const dailyRate     = payslip.working_days > 0 ? (Number(payslip.net_salary) + lopAmount) / payslip.working_days : 0
-  const lopDaysDisplay = (lopAmount > 0 && dailyRate > 0)
-    ? +(lopAmount / dailyRate).toFixed(1)
-    : 0
+  const lopDaysDisplay = payslip.lop_days != null
+    ? Number(payslip.lop_days)
+    : (lopAmount > 0 && dailyRate > 0)
+      ? +(lopAmount / dailyRate).toFixed(1)
+      : 0
   const netWords  = numberToWords(Math.round(payslip.net_salary))
   const doiStr    = emp.date_of_joining
     ? new Date(emp.date_of_joining).toLocaleDateString('en-IN', { day:'2-digit', month:'short', year:'numeric' })

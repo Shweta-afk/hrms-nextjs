@@ -457,6 +457,10 @@ model Payslip {
   year             Int
   working_days     Int
   present_days     Decimal  @db.Decimal(4, 1)
+  // Day breakdown saved at payroll time (null on payslips made before this was added)
+  full_days        Decimal? @db.Decimal(4, 1)
+  half_days        Int?
+  lop_days         Decimal? @db.Decimal(4, 1)
   earnings         Json
   deductions       Json
   gross_salary     Decimal  @db.Decimal(10, 2)

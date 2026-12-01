@@ -203,7 +203,10 @@ export async function GET(
       'Department':  ps.employee.department?.name ?? '',
       'Working Days':Number(ps.working_days),
       'Present Days':Number(ps.present_days),
-      'LOP Days':    Math.max(0, Number(ps.working_days) - Number(ps.present_days)),
+      'Half Days':   ps.half_days ?? '',
+      // Saved at payroll time. (working_days here is calendar days, so
+      // subtracting present days from it counted week offs as LOP.)
+      'LOP Days':    ps.lop_days != null ? Number(ps.lop_days) : '',
       'Gross (₹)':   Number(ps.gross_salary),
       'Deductions (₹)': Number(ps.total_deductions),
       'Net Salary (₹)': Number(ps.net_salary),

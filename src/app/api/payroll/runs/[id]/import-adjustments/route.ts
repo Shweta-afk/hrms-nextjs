@@ -307,7 +307,7 @@ export async function POST(
 
       // LOP before/after HR's codes, using the same rules as payroll
       let lopDelta = 0
-      let newPresentDays: number | null = null
+      let newDayCounts: { present_days: number; full_days: number; half_days: number; lop_days: number } | null = null
       if (codeChanges.length > 0) {
         const lopFor = (att: { date: Date; status: string }[]) => computePeriodLop({
           periodStart, periodEnd, dateOfJoining: emp.date_of_joining,
@@ -320,7 +320,12 @@ export async function POST(
         const ctcMonthly = (emp.ctc_annual ? Number(emp.ctc_annual) : 300_000) / 12   // same default as payroll run
         const rate = calendarDays > 0 ? ctcMonthly / calendarDays : 0
         lopDelta = Math.round(rate * after.lopDays) - Math.round(rate * before.lopDays)
-        newPresentDays = after.effectivePresentDays
+        newDayCounts = {
+          present_days: after.effectivePresentDays,
+          full_days: after.fullDays,
+          half_days: after.halfDays,
+          lop_days: after.lopDays,
+        }
 
         await prisma.$transaction(codeChanges.map(c => {
           const keepsLate = c.status === 'present'
@@ -454,7 +459,7 @@ export async function POST(
             deductions:       curDeductions,
             total_deductions: curTotDed,
             net_salary:       codesNet,
-            ...(newPresentDays !== null ? { present_days: newPresentDays } : {}),
+            ...(newDayCounts ?? {}),
             is_manually_adjusted: true,
             original_earnings:    (payslip.is_manually_adjusted ? payslip.original_earnings   : payslip.earnings)   ?? Prisma.DbNull,
             original_deductions:  (payslip.is_manually_adjusted ? payslip.original_deductions : payslip.deductions) ?? Prisma.DbNull,
@@ -499,7 +504,7 @@ export async function POST(
           original_earnings:    origEarnings   ?? Prisma.DbNull,
           original_deductions:  origDeductions ?? Prisma.DbNull,
           original_net_salary:  origNet,
-          ...(newPresentDays !== null ? { present_days: newPresentDays } : {}),
+          ...(newDayCounts ?? {}),
           adjustment_note:      adjNote || null,
         },
       })

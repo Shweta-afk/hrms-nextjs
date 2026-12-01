@@ -13,6 +13,9 @@ interface Payslip {
   year: number;
   working_days: number;
   present_days: number;
+  full_days?: number | string | null;
+  half_days?: number | null;
+  lop_days?: number | string | null;
   earnings: Record<string, number>;
   deductions: Record<string, number>;
   gross_salary: number;
@@ -268,18 +271,19 @@ export default function PayslipPage() {
                     </th>
                   </tr>
                   <tr>
-                    {['Days in Month','Days Paid','Days Present','Week Off / Holidays','LWP / Absent'].map(h => (
+                    {['Days in Month','Full Days Present','Half Days','Effective Days Paid','LOP Days'].map(h => (
                       <th key={h} className="border border-gray-200 bg-gray-50 text-gray-500 text-xs font-semibold text-center px-2 py-1.5">{h}</th>
                     ))}
                   </tr>
                 </thead>
                 <tbody>
                   <tr className="text-center text-sm">
+                    {/* Same numbers as the printed payslip (src/lib/payslip-html.ts) */}
                     <td className="border border-gray-200 py-2.5">{payslip.working_days}</td>
-                    <td className="border border-gray-200 py-2.5">{payslip.present_days}</td>
-                    <td className="border border-gray-200 py-2.5">{payslip.present_days}</td>
-                    <td className="border border-gray-200 py-2.5">—</td>
-                    <td className="border border-gray-200 py-2.5">{Math.max(0, payslip.working_days - Number(payslip.present_days))}</td>
+                    <td className="border border-gray-200 py-2.5">{payslip.full_days != null ? Number(payslip.full_days) : Math.floor(Number(payslip.present_days))}</td>
+                    <td className="border border-gray-200 py-2.5">{payslip.half_days != null ? (payslip.half_days || '—') : (Math.round((Number(payslip.present_days) % 1) * 2) || '—')}</td>
+                    <td className="border border-gray-200 py-2.5 font-semibold">{Number(payslip.present_days)}</td>
+                    <td className="border border-gray-200 py-2.5">{payslip.lop_days != null ? (Number(payslip.lop_days) || '—') : '—'}</td>
                   </tr>
                 </tbody>
               </table>
