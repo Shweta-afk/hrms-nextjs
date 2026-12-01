@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { requireAdmin } from '@/lib/auth'
 import { prisma } from '@/lib/prisma'
 import { randomUUID } from 'crypto'
+import { codeToStatus } from '@/lib/attendance-codes'
 
 // ── Month name → 0-indexed month number ────────────────────────────────────
 const MONTH_MAP: Record<string, number> = {
@@ -201,7 +202,10 @@ export async function POST(req: NextRequest) {
             email:           placeholderEmail,
             employment_type: 'full_time',
             status:          'active',
-            date_of_joining: new Date(),
+            // Not "today": the file proves they were already working from the
+            // start of its period, and a later joining date would make
+            // payroll treat those days as before-joining.
+            date_of_joining: periodStart,
           },
         })
         employeeId = newEmp.id
@@ -274,14 +278,19 @@ export async function POST(req: NextRequest) {
         const inTime  = toDateTime(actualDate, cleanTime(inTimeCols[col] ?? ''))
         const outTime = toDateTime(actualDate, cleanTime(outTimeCols[col] ?? ''))
 
+        // Codes: P, HD, L, A, WO, Holiday (see src/lib/attendance-codes.ts)
+        const parsed = codeToStatus(rawStatus)
         let status: string
-        if (rawStatus === 'P') {
+        if (parsed === 'present') {
           if (late > 0) { status = 'late'; lateCount++ }
           else          { status = 'present' }
           presentCount++
+        } else if (parsed && parsed !== 'absent') {
+          // HD / L / WO / Holiday / WFH — take the sheet's code as-is
+          status = parsed
         } else {
-          // Cross-check against org holidays & weekly offs so holidays
-          // don't count as LOP in payroll reports.
+          // A (or an unrecognised code): cross-check against org holidays &
+          // weekly offs so holidays don't count as LOP in payroll reports.
           status = resolveAbsentStatus(actualDate)
           if (status === 'absent') absentCount++
         }

@@ -128,7 +128,8 @@ const Payroll = () => {
   const [adjUploading, setAdjUploading] = useState(false)
   const [adjResult, setAdjResult] = useState<{
     adjusted: number; unchanged: number; not_found: number;
-    diffs: Array<{ emp_code: string; name: string; original_net: number; adjusted_net: number }>
+    attendance_days_updated?: number
+    diffs: Array<{ emp_code: string; name: string; original_net: number; adjusted_net: number; days_changed?: number }>
     skipped?: Array<{ row: number; emp_code: string; reason: string }>
   } | null>(null)
 
@@ -1194,6 +1195,11 @@ const Payroll = () => {
                   <p className="text-xs text-muted-foreground">Not Found</p>
                 </div>
               </div>
+              {(adjResult.attendance_days_updated ?? 0) > 0 && (
+                <p className="text-xs text-muted-foreground">
+                  {adjResult.attendance_days_updated} attendance day{adjResult.attendance_days_updated === 1 ? '' : 's'} updated from your file (P, HD, L, A, WO, Holiday). Your file is final — re-running payroll keeps these payslips.
+                </p>
+              )}
               {adjResult.diffs.length > 0 && (
                 <div className="max-h-48 overflow-y-auto rounded border">
                   <table className="w-full text-xs">
@@ -1208,7 +1214,10 @@ const Payroll = () => {
                     <tbody>
                       {adjResult.diffs.map((d, i) => (
                         <tr key={i} className="border-t">
-                          <td className="px-3 py-1.5">{d.name} <span className="text-muted-foreground">({d.emp_code})</span></td>
+                          <td className="px-3 py-1.5">
+                            {d.name} <span className="text-muted-foreground">({d.emp_code})</span>
+                            {d.days_changed ? <span className="ml-1 text-[10px] text-muted-foreground">· {d.days_changed} day{d.days_changed === 1 ? '' : 's'} changed</span> : null}
+                          </td>
                           <td className="px-3 py-1.5 text-right tabular-nums line-through text-muted-foreground">{fmt(d.original_net)}</td>
                           <td className="px-3 py-1.5 text-right tabular-nums font-medium text-kpi-green">{fmt(d.adjusted_net)}</td>
                           <td className={`px-3 py-1.5 text-right tabular-nums text-xs ${d.adjusted_net > d.original_net ? 'text-kpi-green' : 'text-destructive'}`}>

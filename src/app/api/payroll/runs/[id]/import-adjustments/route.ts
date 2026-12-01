@@ -2,6 +2,9 @@ import { NextRequest, NextResponse } from 'next/server'
 import { requireAdmin } from '@/lib/auth'
 import { prisma } from '@/lib/prisma'
 import { Prisma } from '@prisma/client'
+import { codeToStatus, statusToCode } from '@/lib/attendance-codes'
+import { computePeriodLop, effectiveJoinDate } from '@/lib/payroll/lop'
+import { isWorkingDay, type OffDayRule } from '@/lib/payroll/shift-schedule'
 // XLSX loaded lazily inside handler — keeps cold-start lean
 
 export async function POST(
@@ -126,6 +129,8 @@ export async function POST(
     const salAdvIdx     = findHeader(h => /salary\s*advance/.test(h))
     const prevSalIdx    = findHeader(h => /previous\s*salary/.test(h))
     const actualSalIdx  = findHeader(h => /^actual\s*salary/.test(h))
+    // Net the system had at export time — tells us whether HR typed a new amount
+    const sysNetIdx     = findHeader(h => /^system\s*net/.test(h))
 
     if (empCodeIdx === -1 || netSalIdx === -1) {
       return NextResponse.json(
@@ -148,8 +153,89 @@ export async function POST(
 
     const payslips = await prisma.payslip.findMany({
       where: { org_id: session.user.org_id, payroll_run_id: id },
-      include: { employee: { select: { emp_code: true, first_name: true, last_name: true } } },
+      include: {
+        employee: {
+          select: {
+            id: true, emp_code: true, first_name: true, last_name: true,
+            ctc_annual: true, date_of_joining: true,
+            shift_group: { select: { weekly_offs: true, off_day_rules: true } },
+          },
+        },
+      },
     })
+
+    // ── Daily attendance codes in the file (HR's adjusted sheet is final) ──
+    // Columns like "01-Tue" (Export for Review) or "01 Dec" (attendance
+    // report). Each is paired with a date of the run's period by day number,
+    // in order, so periods that cross a month (21 Apr–20 May) work too.
+    const periodStart = run.period_from
+      ? new Date(run.period_from)
+      : new Date(Date.UTC(run.year, run.month - 1, 1))
+    const periodEnd = run.period_to
+      ? new Date(run.period_to)
+      : new Date(Date.UTC(run.year, run.month, 0))
+    const periodDates: Date[] = []
+    for (
+      let d = new Date(Date.UTC(periodStart.getUTCFullYear(), periodStart.getUTCMonth(), periodStart.getUTCDate()));
+      d <= periodEnd;
+      d = new Date(d.getTime() + 86_400_000)
+    ) periodDates.push(d)
+    const calendarDays = periodDates.length
+
+    const dayCols: Array<{ col: number; date: Date; iso: string }> = []
+    {
+      let cursor = 0
+      headers.forEach((h, col) => {
+        const m = String(h).trim().match(/^(\d{1,2})[-\s][A-Za-z]{3}$/)
+        if (!m) return
+        const dayNum = parseInt(m[1], 10)
+        while (cursor < periodDates.length && periodDates[cursor].getUTCDate() !== dayNum) cursor++
+        if (cursor >= periodDates.length) return
+        const date = periodDates[cursor++]
+        dayCols.push({ col, date, iso: date.toISOString().slice(0, 10) })
+      })
+    }
+
+    // Only needed when the file carries daily codes
+    let holidays: { date: Date; type: string }[] = []
+    let orgWeeklyOffs: number[] = [0, 6]
+    const holidayDates = new Set<string>()
+    const workingDayOverrides = new Set<string>()
+    const attByEmp = new Map<string, Map<string, { date: Date; status: string }>>()
+    if (dayCols.length > 0) {
+      const org = await prisma.organisation.findUnique({
+        where: { id: session.user.org_id },
+        select: { settings: true },
+      })
+      const settings = (org?.settings ?? {}) as Record<string, unknown>
+      const workWeekDays = (settings.work_week_days as number) ?? 5
+      orgWeeklyOffs = Array.isArray(settings.weekly_offs)
+        ? (settings.weekly_offs as number[])
+        : workWeekDays >= 6 ? [0] : [0, 6]
+      holidays = await prisma.holiday.findMany({
+        where: { org_id: session.user.org_id, date: { gte: periodStart, lte: periodEnd } },
+        select: { date: true, type: true },
+      })
+      for (const h of holidays) {
+        const ds = new Date(h.date).toISOString().slice(0, 10)
+        if (h.type === 'working_day') workingDayOverrides.add(ds)
+        else holidayDates.add(ds)
+      }
+      const att = await prisma.attendanceRecord.findMany({
+        where: {
+          org_id: session.user.org_id,
+          employee_id: { in: payslips.map(p => p.employee.id) },
+          date: { gte: periodStart, lte: periodEnd },
+        },
+        select: { employee_id: true, date: true, status: true },
+      })
+      for (const a of att) {
+        const m = attByEmp.get(a.employee_id) ?? new Map()
+        m.set(new Date(a.date).toISOString().slice(0, 10), { date: a.date, status: a.status })
+        attByEmp.set(a.employee_id, m)
+      }
+    }
+    let attendanceDaysUpdated = 0
     // Normalize emp_code for lookup: lowercase, strip whitespace and leading
     // zeros. Excel sometimes converts "0001" to integer 1, and HR may copy
     // codes with different casing. Without this normalization a perfectly
@@ -161,7 +247,7 @@ export async function POST(
     let adjusted = 0
     let unchanged = 0
     let notFound = 0
-    const diffs: Array<{ emp_code: string; name: string; original_net: number; adjusted_net: number }> = []
+    const diffs: Array<{ emp_code: string; name: string; original_net: number; adjusted_net: number; days_changed?: number }> = []
     // Per-row reason, so HR can see WHY a row didn't update when the totals
     // surprise them. Capped to avoid blowing up the response on huge files.
     const skipped: Array<{ row: number; emp_code: string; reason: string }> = []
@@ -191,6 +277,61 @@ export async function POST(
         unchanged++ // count it under unchanged so it shows up in the modal totals
         noteSkip(i + 1, rawCode, 'payslip already HR-approved — unapprove it from the employee\'s payslip page before re-adjusting')
         continue
+      }
+
+      // ── 1. Apply HR's daily codes to attendance (they override the system) ──
+      const emp = payslip.employee
+      const offRules = (emp.shift_group?.off_day_rules as OffDayRule[] | null | undefined) ?? null
+      const offs = (emp.shift_group?.weekly_offs as number[] | undefined) ?? orgWeeklyOffs
+      const joinIso = effectiveJoinDate(emp.date_of_joining, [...(attByEmp.get(emp.id)?.values() ?? [])])?.toISOString().slice(0, 10) ?? ''
+      const empAtt = attByEmp.get(emp.id) ?? new Map<string, { date: Date; status: string }>()
+      const codeChanges: Array<{ date: Date; iso: string; status: string }> = []
+      const badCodes: string[] = []
+      for (const dc of dayCols) {
+        const raw = String(row[dc.col] ?? '').trim()
+        if (!raw) continue                      // blank = leave as the system has it
+        if (joinIso && dc.iso < joinIso) continue // before joining — ignored
+        const status = codeToStatus(raw)
+        if (!status) { badCodes.push(raw); continue }
+        const rec = empAtt.get(dc.iso)
+        const current = rec
+          ? codeToStatus(statusToCode(rec.status))   // late/early-departure all read as P
+          : isWorkingDay(dc.date, offRules, offs, holidayDates, workingDayOverrides)
+            ? 'absent'
+            : holidayDates.has(dc.iso) ? 'holiday' : 'weekly_off'
+        if (status !== current) codeChanges.push({ date: dc.date, iso: dc.iso, status })
+      }
+      if (badCodes.length > 0) {
+        noteSkip(i + 1, rawCode, `unrecognised day codes ignored: ${[...new Set(badCodes)].join(', ')} (use P, HD, L, A, WO or Holiday)`)
+      }
+
+      // LOP before/after HR's codes, using the same rules as payroll
+      let lopDelta = 0
+      let newPresentDays: number | null = null
+      if (codeChanges.length > 0) {
+        const lopFor = (att: { date: Date; status: string }[]) => computePeriodLop({
+          periodStart, periodEnd, dateOfJoining: emp.date_of_joining,
+          attendance: att, offDayRules: offRules, weeklyOffs: offs, holidays,
+        })
+        const before = lopFor([...empAtt.values()])
+        const merged = new Map(empAtt)
+        for (const c of codeChanges) merged.set(c.iso, { date: c.date, status: c.status })
+        const after = lopFor([...merged.values()])
+        const ctcMonthly = (emp.ctc_annual ? Number(emp.ctc_annual) : 300_000) / 12   // same default as payroll run
+        const rate = calendarDays > 0 ? ctcMonthly / calendarDays : 0
+        lopDelta = Math.round(rate * after.lopDays) - Math.round(rate * before.lopDays)
+        newPresentDays = after.effectivePresentDays
+
+        await prisma.$transaction(codeChanges.map(c => {
+          const keepsLate = c.status === 'present'
+          return prisma.attendanceRecord.upsert({
+            where: { org_id_employee_id_date: { org_id: session.user.org_id, employee_id: emp.id, date: c.date } },
+            update: { status: c.status, source: 'hr_payroll_adjustment', ...(keepsLate ? {} : { is_late: false, late_by_minutes: 0 }) },
+            create: { org_id: session.user.org_id, employee_id: emp.id, date: c.date, status: c.status, source: 'hr_payroll_adjustment' },
+          })
+        }))
+        attByEmp.set(emp.id, merged)
+        attendanceDaysUpdated += codeChanges.length
       }
 
       // Read named columns from the Export-for-Review template
@@ -274,7 +415,58 @@ export async function POST(
       const finalTotalDed = sum(newDeductions)
       const adjNote = adjNoteIdx !== -1 ? String(row[adjNoteIdx] ?? '').trim() : ''
 
-      if (newNetSalary === oldNetSalary) {
+      // Did HR type a new amount? Compare against what the file was exported
+      // with (so re-uploading the same file after its codes were applied
+      // doesn't undo them). Older files without that column fall back to the
+      // current payslip net.
+      const sysNetCell = sysNetIdx !== -1 ? row[sysNetIdx] : ''
+      const amountEdited = sysNetCell !== '' && sysNetCell != null
+        ? newNetSalary !== Math.round(Number(sysNetCell) || 0)
+        : newNetSalary !== oldNetSalary
+
+      // ── 2. Amount not edited, but HR changed day codes → re-price LOP ──
+      // (If HR also typed a new amount, that amount is final and wins below.)
+      if (!amountEdited && codeChanges.length > 0) {
+        if (lopDelta === 0) {
+          // e.g. A → L: attendance corrected, pay is the same
+          unchanged++
+          noteSkip(i + 1, rawCode, `${codeChanges.length} day code${codeChanges.length === 1 ? '' : 's'} updated in attendance; pay unchanged`)
+          continue
+        }
+        const curDeductions = { ...(payslip.deductions as Record<string, number>) }
+        const lopLine = Math.max(0, (curDeductions['Loss of Pay'] || 0) + lopDelta)
+        if (lopLine > 0) curDeductions['Loss of Pay'] = lopLine
+        else delete curDeductions['Loss of Pay']
+        const curGross   = sum(payslip.earnings as Record<string, number>)
+        const curTotDed  = sum(curDeductions)
+        const codesNet   = Math.max(0, curGross - curTotDed)
+
+        diffs.push({
+          emp_code: emp.emp_code,
+          name: `${emp.first_name} ${emp.last_name}`,
+          original_net: oldNetSalary,
+          adjusted_net: codesNet,
+          days_changed: codeChanges.length,
+        })
+        await prisma.payslip.update({
+          where: { id: payslip.id },
+          data: {
+            deductions:       curDeductions,
+            total_deductions: curTotDed,
+            net_salary:       codesNet,
+            ...(newPresentDays !== null ? { present_days: newPresentDays } : {}),
+            is_manually_adjusted: true,
+            original_earnings:    (payslip.is_manually_adjusted ? payslip.original_earnings   : payslip.earnings)   ?? Prisma.DbNull,
+            original_deductions:  (payslip.is_manually_adjusted ? payslip.original_deductions : payslip.deductions) ?? Prisma.DbNull,
+            original_net_salary:  payslip.is_manually_adjusted ? payslip.original_net_salary : payslip.net_salary,
+            adjustment_note:      adjNote || `Attendance adjusted by HR (${codeChanges.length} day${codeChanges.length === 1 ? '' : 's'})`,
+          },
+        })
+        adjusted++
+        continue
+      }
+
+      if (!amountEdited || newNetSalary === oldNetSalary) {
         unchanged++
         noteSkip(i + 1, rawCode, `net unchanged (₹${oldNetSalary}). If you edited the file, make sure the "To be Credited" or "Net Salary" column reflects the new amount — open in Excel to let the formula re-evaluate, or type the new value directly.`)
         continue
@@ -292,6 +484,7 @@ export async function POST(
         name: `${payslip.employee.first_name} ${payslip.employee.last_name}`,
         original_net: oldNetSalary,
         adjusted_net: newNetSalary,
+        ...(codeChanges.length > 0 ? { days_changed: codeChanges.length } : {}),
       })
 
       await prisma.payslip.update({
@@ -306,6 +499,7 @@ export async function POST(
           original_earnings:    origEarnings   ?? Prisma.DbNull,
           original_deductions:  origDeductions ?? Prisma.DbNull,
           original_net_salary:  origNet,
+          ...(newPresentDays !== null ? { present_days: newPresentDays } : {}),
           adjustment_note:      adjNote || null,
         },
       })
@@ -331,7 +525,7 @@ export async function POST(
 
     return NextResponse.json({
       success: true,
-      data: { adjusted, unchanged, not_found: notFound, diffs, skipped },
+      data: { adjusted, unchanged, not_found: notFound, diffs, skipped, attendance_days_updated: attendanceDaysUpdated },
     })
   } catch (error) {
     console.error('Import adjustments error:', error)

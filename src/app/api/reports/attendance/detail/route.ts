@@ -3,6 +3,7 @@ import { requireAdmin } from '@/lib/auth'
 import { prisma } from '@/lib/prisma'
 import { getShiftSettings } from '@/lib/punch-processor'
 import { eachDayOfInterval, format, isWeekend, parseISO } from 'date-fns'
+import { ATTENDANCE_CODE, statusToCode } from '@/lib/attendance-codes'
 
 /**
  * GET /api/reports/attendance/detail?from=2026-05-21&to=2026-06-20&format=excel
@@ -119,22 +120,16 @@ export async function GET(req: NextRequest) {
       return Math.max(0, shiftEndMins - outMins)
     }
 
+    // Codes: P, HD, L, A, WO, Holiday (+ WFH) — src/lib/attendance-codes.ts
     function dayStatus(rec: typeof records[0] | undefined, dateStr: string): string {
       if (!rec) {
-        if (holidaySet.has(dateStr)) return 'H'
+        if (holidaySet.has(dateStr)) return ATTENDANCE_CODE.HOLIDAY
         const d = parseISO(dateStr)
-        if (isWeekend(d)) return 'W'
-        return 'A'
+        if (isWeekend(d)) return ATTENDANCE_CODE.WEEK_OFF
+        return ATTENDANCE_CODE.ABSENT
       }
-      const s = rec.status
-      if (s === 'present' || s === 'late') return 'P'
-      if (s === 'half_day') return 'HD'
-      if (s === 'wfh') return 'WFH'
-      if (s === 'leave') return 'L'
-      if (s === 'holiday') return 'H'
-      if (s === 'weekly_off' || s === 'weekend') return 'W'
-      if (s === 'absent') return 'A'
-      return 'A'
+      const code = statusToCode(rec.status)
+      return Object.values(ATTENDANCE_CODE).includes(code as never) ? code : ATTENDANCE_CODE.ABSENT
     }
 
     // ── Build workbook ────────────────────────────────────────────────────────
@@ -158,8 +153,8 @@ export async function GET(req: NextRequest) {
           if (st === 'P' || st === 'HD' || st === 'WFH') totalPresent++
           else if (st === 'L') totalLeave++
           else if (st === 'A') totalAbsent++
-          else if (st === 'W') totalWO++
-          else if (st === 'H') totalHO++
+          else if (st === 'WO') totalWO++
+          else if (st === 'Holiday') totalHO++
 
           const lateMins  = rec?.late_by_minutes ?? 0
           const earlyMins = rec ? earlyByMinutes(rec.last_out) : 0
@@ -171,11 +166,11 @@ export async function GET(req: NextRequest) {
           totalDurMins   += durMins
           totalOTMins    += otMins
 
-          const isHoliday = st === 'H'
-          const isWeekOff = st === 'W'
+          const isHoliday = st === 'Holiday'
+          const isWeekOff = st === 'WO'
 
           return {
-            shift:     isHoliday ? 'H' : isWeekOff ? 'WO' : 'FS',
+            shift:     isHoliday ? 'Holiday' : isWeekOff ? 'WO' : 'FS',
             in_time:   rec?.first_in  ? fmtHHMMSS(rec.first_in)  : '00:00:00',
             out_time:  rec?.last_out  ? fmtHHMMSS(rec.last_out)  : '00:00:00',
             late_by:   lateMins   ? fmtMinutes(lateMins)   : '00:00',
@@ -281,8 +276,8 @@ export async function GET(req: NextRequest) {
       if (st === 'A')            return C.absent
       if (st === 'HD')           return C.halfDay
       if (st === 'L')            return C.leave
-      if (st === 'H')            return C.holiday
-      if (st === 'W' || st === 'WO') return C.weekend
+      if (st === 'Holiday')            return C.holiday
+      if (st === 'WO') return C.weekend
       return C.rowLabel
     }
 
@@ -311,13 +306,13 @@ export async function GET(req: NextRequest) {
         const ds  = format(day, 'yyyy-MM-dd')
         const rec = empRecs.get(ds)
         const st  = dayStatus(rec, ds)
-        const isH = st === 'H', isW = st === 'W'
+        const isH = st === 'Holiday', isW = st === 'WO'
 
         if (st === 'P' || st === 'HD' || st === 'WFH') totalPresent++
         else if (st === 'L') totalLeave++
         else if (st === 'A') totalAbsent++
-        else if (st === 'W') totalWO++
-        else if (st === 'H') totalHO++
+        else if (st === 'WO') totalWO++
+        else if (st === 'Holiday') totalHO++
 
         const lateMins  = rec?.late_by_minutes ?? 0
         const earlyMins = rec ? earlyByMinutes(rec.last_out) : 0
@@ -327,7 +322,7 @@ export async function GET(req: NextRequest) {
         totalDurMins  += durMins;  totalOTMins    += otMins
 
         dataRows.push({
-          shift:      isH ? 'H' : isW ? 'WO' : 'FS',
+          shift:      isH ? 'Holiday' : isW ? 'WO' : 'FS',
           in_time:    rec?.first_in ? fmtHHMMSS(rec.first_in) : '00:00:00',
           out_time:   rec?.last_out ? fmtHHMMSS(rec.last_out) : '00:00:00',
           late_by:    lateMins  ? fmtMinutes(lateMins)  : '00:00',
@@ -419,7 +414,7 @@ export async function GET(req: NextRequest) {
             fillColor = C.earlyVal
           } else if (d.status === 'A') {
             fillColor = { bg: 'F9FAFB', fg: 'CBD5E0' }
-          } else if (d.status === 'W' || d.status === 'H') {
+          } else if (d.status === 'WO' || d.status === 'Holiday') {
             fillColor = C.weekend
           }
 

@@ -3,6 +3,7 @@ import { requireAdmin } from '@/lib/auth'
 import { prisma } from '@/lib/prisma'
 // XLSX loaded lazily inside handler — keeps cold-start lean
 import { format } from 'date-fns'
+import { ATTENDANCE_CODE } from '@/lib/attendance-codes'
 
 /**
  * GET /api/reports/attendance/range?from=YYYY-MM-DD&to=YYYY-MM-DD&format=excel|json
@@ -29,8 +30,8 @@ import { format } from 'date-fns'
  *
  * Status priority for each (employee, date) cell:
  *   1. AttendanceRecord present → use its status
- *   2. Approved LeaveRequest covers the date → leave-type code (SL, CL, ...)
- *   3. Date is a Holiday → "H"
+ *   2. Approved LeaveRequest covers the date → "L"
+ *   3. Date is a Holiday → "Holiday"
  *   4. Saturday or Sunday → "WO"
  *   5. Otherwise → "A"
  *
@@ -40,18 +41,8 @@ import { format } from 'date-fns'
 
 // Status code each cell renders. Single character / short codes keep the
 // grid scannable when there are 30+ date columns.
-const STATUS_CODE: Record<string, string> = {
-  present:        'P',
-  late:           'L',
-  half_day:       'HD',
-  wfh:            'WFH',
-  pending_review: 'PR',
-  leave:          'LV',
-  holiday:        'H',
-  weekly_off:     'WO',
-  weekend:        'WO',
-  absent:         'A',
-}
+// Codes come from src/lib/attendance-codes.ts: P, HD, L, A, WO, Holiday (+ WFH).
+// Late arrivals show as P; lateness is in the Late / Late Mins columns.
 
 export async function GET(req: NextRequest) {
   try {
@@ -205,44 +196,44 @@ export async function GET(req: NextRequest) {
           let code: string
           switch (rec.status) {
             case 'present':
-              if (rec.is_late) { code = 'L'; late++; lateMins += rec.late_by_minutes }
-              else             { code = 'P' }
+              code = ATTENDANCE_CODE.PRESENT
+              if (rec.is_late) { late++; lateMins += rec.late_by_minutes }
               present++
               break
             case 'late':
-              code = 'L'
+              code = ATTENDANCE_CODE.PRESENT
               late++
               present++
               lateMins += rec.late_by_minutes
               break
             case 'half_day':
-              code = 'HD'
+              code = ATTENDANCE_CODE.HALF_DAY
               halfDay++
               if (rec.is_late) { lateMins += rec.late_by_minutes }
               break
             case 'wfh':
-              code = 'WFH'
+              code = ATTENDANCE_CODE.WFH
               wfh++
               break
             case 'pending_review':
-              code = 'PR'
+              code = ATTENDANCE_CODE.PRESENT
               present++
               break
             case 'leave':
-              code = lvCode ?? 'LV'
+              code = ATTENDANCE_CODE.LEAVE
               leaveCount++
               break
             case 'holiday':
-              code = 'H'
+              code = ATTENDANCE_CODE.HOLIDAY
               holiday++
               break
             case 'weekly_off':
             case 'weekend':
-              code = 'WO'
+              code = ATTENDANCE_CODE.WEEK_OFF
               weeklyOff++
               break
             default:
-              code = 'A'
+              code = ATTENDANCE_CODE.ABSENT
               absent++
               break
           }
@@ -251,18 +242,18 @@ export async function GET(req: NextRequest) {
         }
         if (lvCode) {
           leaveCount++
-          return lvCode
+          return ATTENDANCE_CODE.LEAVE
         }
         if (isHol) {
           holiday++
-          return 'H'
+          return ATTENDANCE_CODE.HOLIDAY
         }
         if (day.isWeekend) {
           weeklyOff++
-          return 'WO'
+          return ATTENDANCE_CODE.WEEK_OFF
         }
         absent++
-        return 'A'
+        return ATTENDANCE_CODE.ABSENT
       })
 
       rows.push([
@@ -315,7 +306,7 @@ export async function GET(req: NextRequest) {
       { wch: 22 },  // Name
       { wch: 16 },  // Department
       { wch: 16 },  // Designation
-      ...days.map(() => ({ wch: 6 })),
+      ...days.map(() => ({ wch: 8 })),   // fits "Holiday"
       { wch: 9 },   // Present
       { wch: 8 },   // Absent
       { wch: 7 },   // Late
@@ -358,9 +349,3 @@ export async function GET(req: NextRequest) {
     )
   }
 }
-
-// Suppress an unused import warning from STATUS_CODE staying for reference
-// usage at the top of the file. The Excel/JSON build uses inline switch
-// rather than the map (so the order of priority is explicit) but keeping
-// STATUS_CODE documents the canonical codes for any future caller.
-void STATUS_CODE

@@ -4,6 +4,7 @@ import { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
 import { calculatePF, calculateESI, calculatePT, calculateTDS } from '@/lib/payroll/compliance'
 import { getWorkingDaysInPeriod, type OffDayRule } from '@/lib/payroll/shift-schedule'
+import { computePeriodLop, PRE_JOIN_DEDUCTION } from '@/lib/payroll/lop'
 import { logger } from '@/lib/logger'
 
 export async function POST(req: NextRequest) {
@@ -152,7 +153,7 @@ export async function POST(req: NextRequest) {
         employee_id: { in: employees.map(e => e.id) },
         date: { gte: monthStart, lte: monthEnd },
       },
-      select: { employee_id: true, status: true, overtime_hours: true, is_late: true, late_by_minutes: true, last_out: true },
+      select: { employee_id: true, date: true, status: true, overtime_hours: true, is_late: true, late_by_minutes: true, last_out: true },
     })
 
     // Group attendance by employee_id for O(1) lookup
@@ -168,7 +169,32 @@ export async function POST(req: NextRequest) {
     let runTotalNet = 0
     const zeroAttendanceEmployees: Array<{ emp_code?: string | null; first_name: string; id: string }> = []
 
+    // HR's adjusted file is the final word. Once HR has uploaded adjustments
+    // for an employee this month, re-running payroll must not recalculate
+    // (and silently undo) that payslip — whatever attendance now says.
+    const adjustedPayslips = await prisma.payslip.findMany({
+      where: {
+        org_id: session.user.org_id,
+        month: run.month,
+        year: run.year,
+        employee_id: { in: employees.map(e => e.id) },
+        is_manually_adjusted: true,
+      },
+      select: { employee_id: true, gross_salary: true, total_deductions: true, net_salary: true },
+    })
+    const adjustedByEmp = new Map(adjustedPayslips.map(p => [p.employee_id, p]))
+    let keptAdjusted = 0
+
     for (const employee of employees) {
+      const kept = adjustedByEmp.get(employee.id)
+      if (kept) {
+        runTotalGross      += Number(kept.gross_salary)
+        runTotalDeductions += Number(kept.total_deductions)
+        runTotalNet        += Number(kept.net_salary)
+        keptAdjusted++
+        continue
+      }
+
       const attendance = attendanceByEmp.get(employee.id) ?? []
 
       if (attendance.length === 0) {
@@ -179,20 +205,19 @@ export async function POST(req: NextRequest) {
         })
       }
 
-      // ── Working days in the period for this employee (LOP calculation only) ──
+      // ── Working days, LOP days and pre-joining days (rules in src/lib/payroll/lop.ts) ──
+      // Working days start from the joining date for mid-period joiners, so
+      // days before they joined are never LOP.
       const empShiftGroup = employee.shift_group as { weekly_offs: number[]; off_day_rules: OffDayRule[] | null } | null
-      const workingDays = empShiftGroup
-        ? getWorkingDaysInPeriod(monthStart, monthEnd, empShiftGroup.off_day_rules, empShiftGroup.weekly_offs, holidays, workingDayOverrides)
-        : orgWorkingDays
-
-      // ── Attendance counts ──
-      // wfh = weekend/holiday half-day working (HD in SmartOffice) = full salary day
-      const fullPresentDays = attendance.filter(
-        a => a.status === 'present' || a.status === 'late' || a.status === 'pending_review' || a.status === 'wfh'
-      ).length
-      const halfDayCount = attendance.filter(a => a.status === 'half_day').length
-      const effectivePresentDays = fullPresentDays + halfDayCount * 0.5
-      const lopDays = Math.max(0, workingDays - effectivePresentDays)
+      const { lopDays, effectivePresentDays, preJoinDays } = computePeriodLop({
+        periodStart: monthStart,
+        periodEnd: monthEnd,
+        dateOfJoining: employee.date_of_joining,
+        attendance,
+        offDayRules: empShiftGroup ? empShiftGroup.off_day_rules : null,
+        weeklyOffs: empShiftGroup ? empShiftGroup.weekly_offs : weeklyOffs,
+        holidays,
+      })
 
       const totalOtHours = attendance.reduce(
         (sum, a) => sum + (a.overtime_hours ? Number(a.overtime_hours) : 0),
@@ -239,6 +264,11 @@ export async function POST(req: NextRequest) {
       // grossSalary = full monthly CTC — structure is for payslip breakdown display only
       const grossSalary = Math.round(ctcMonthly) + otPay + incentiveAmount
 
+      // Days before joining: not employed yet → unpaid, shown as their own line (not LOP)
+      const preJoinAmount = preJoinDays > 0
+        ? Math.round((ctcMonthly / periodCalendarDays) * preJoinDays)
+        : 0
+
       const lopAmount = lopDays > 0
         ? Math.round((ctcMonthly / periodCalendarDays) * lopDays)
         : 0
@@ -271,6 +301,7 @@ export async function POST(req: NextRequest) {
       }
 
       const empDeductions: Record<string, number> = {}
+      if (preJoinAmount > 0)      empDeductions[PRE_JOIN_DEDUCTION]     = preJoinAmount
       if (lopAmount > 0)          empDeductions['Loss of Pay']          = lopAmount
       if (latePenaltyAmount > 0)  empDeductions['Late Penalty']         = latePenaltyAmount
       if ((pf as any).employee > 0) empDeductions['PF (Employee)']      = (pf as any).employee
@@ -336,6 +367,12 @@ export async function POST(req: NextRequest) {
     })
 
     const warnings: string[] = []
+    if (keptAdjusted > 0) {
+      warnings.push(
+        `${keptAdjusted} payslip${keptAdjusted === 1 ? ' was' : 's were'} kept exactly as HR adjusted ` +
+        `${keptAdjusted === 1 ? 'it' : 'them'} (uploaded adjustments are final and are not recalculated).`
+      )
+    }
     if (zeroAttendanceEmployees.length > 0) {
       warnings.push(
         `${zeroAttendanceEmployees.length} employee${zeroAttendanceEmployees.length === 1 ? '' : 's'} ` +

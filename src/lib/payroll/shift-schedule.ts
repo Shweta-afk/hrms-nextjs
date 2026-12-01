@@ -85,6 +85,24 @@ export function getWorkingDaysInPeriod(
   return count
 }
 
+/**
+ * Is this single date a working day? Same rules as getWorkingDaysInPeriod:
+ * scheduled off-days and real holidays are not, unless HR overrode them.
+ * `holidayDates` / `workingDayOverrides` are sets of YYYY-MM-DD strings.
+ */
+export function isWorkingDay(
+  date: Date,
+  offDayRules: OffDayRule[] | null | undefined,
+  legacyWeeklyOffs: number[],
+  holidayDates: Set<string>,
+  workingDayOverrides: Set<string>,
+): boolean {
+  const iso = date.toISOString().slice(0, 10)
+  if (workingDayOverrides.has(iso)) return true
+  if (isScheduledOffDay(date, offDayRules, legacyWeeklyOffs)) return false
+  return !holidayDates.has(iso)
+}
+
 const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 const ORDINAL: Record<number, string> = { 1: '1st', 2: '2nd', 3: '3rd', 4: '4th', 5: '5th', [-1]: 'last' }
 

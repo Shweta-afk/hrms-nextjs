@@ -105,7 +105,7 @@ function codeColor(code: string): string {
     case 'HD':  return 'bg-blue-50/60 dark:bg-blue-900/15 text-blue-700 dark:text-blue-400'
     case 'A':   return 'bg-red-50/60 dark:bg-red-900/15 text-red-600 dark:text-red-400 font-semibold'
     case 'WFH': return 'bg-violet-50/60 dark:bg-violet-900/15 text-violet-700 dark:text-violet-400'
-    case 'H':   return 'bg-orange-50/60 dark:bg-orange-900/15 text-orange-700 dark:text-orange-400'
+    case 'Holiday': return 'bg-orange-50/60 dark:bg-orange-900/15 text-orange-700 dark:text-orange-400'
     case 'WO':  return 'bg-muted/40 text-muted-foreground'
     case 'PR':  return 'bg-yellow-50/60 dark:bg-yellow-900/15 text-yellow-700 dark:text-yellow-400'
     default:    return 'bg-zinc-50/60 dark:bg-zinc-900/15 text-zinc-700 dark:text-zinc-300' // leave-type codes
@@ -676,8 +676,8 @@ export default function AttendanceReports() {
                 if (st === 'P')  return 'text-emerald-600 font-bold'
                 if (st === 'A')  return 'text-red-500 font-bold'
                 if (st === 'HD') return 'text-blue-600 font-bold'
-                if (st === 'H')  return 'text-orange-500 font-bold'
-                if (st === 'W' || st === 'WO') return 'text-muted-foreground'
+                if (st === 'Holiday') return 'text-orange-500 font-bold'
+                if (st === 'WO') return 'text-muted-foreground'
                 if (st === 'L')  return 'text-amber-600 font-bold'
                 return ''
               }
@@ -797,12 +797,12 @@ export default function AttendanceReports() {
             <CardContent className="p-0">
               <div className="flex flex-wrap items-center gap-3 px-4 py-2 text-[10px] text-muted-foreground border-b">
                 <span><b className="text-emerald-600">P</b> Present</span>
-                <span><b className="text-amber-600">L</b> Late</span>
+                <span><b className="text-amber-600">L</b> Leave</span>
                 <span><b className="text-blue-600">HD</b> Half Day</span>
                 <span><b className="text-red-600">A</b> Absent</span>
                 <span><b className="text-violet-600">WFH</b> WFH</span>
-                <span><b className="text-orange-600">H</b> Holiday</span>
-                <span><b className="text-muted-foreground">WO</b> Weekly Off</span>
+                <span><b className="text-orange-600">Holiday</b> Holiday</span>
+                <span><b className="text-muted-foreground">WO</b> Week Off</span>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-xs border-collapse">

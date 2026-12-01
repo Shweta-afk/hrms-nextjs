@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireAdmin } from '@/lib/auth'
 import { prisma } from '@/lib/prisma'
-import { getWorkingDaysInPeriod, isScheduledOffDay, type OffDayRule } from '@/lib/payroll/shift-schedule'
+import { isScheduledOffDay, type OffDayRule } from '@/lib/payroll/shift-schedule'
+import { computePeriodLop, effectiveJoinDate } from '@/lib/payroll/lop'
+import { ATTENDANCE_CODE, statusToCode } from '@/lib/attendance-codes'
 // XLSX loaded lazily inside handler — keeps cold-start lean
 
 export async function GET(
@@ -43,11 +45,10 @@ export async function GET(
     })
     const holidayDates = new Set<string>()
     const workingDayOverrides = new Set<string>()
-    const holidayNames = new Map<string, string>()
     for (const h of holidays) {
       const ds = new Date(h.date).toISOString().slice(0, 10)
       if (h.type === 'working_day') workingDayOverrides.add(ds)
-      else { holidayDates.add(ds); holidayNames.set(ds, h.name) }
+      else holidayDates.add(ds)
     }
 
     // Payslips with employee data
@@ -108,7 +109,18 @@ export async function GET(
         empAttendance.map(a => [new Date(a.date).toISOString().slice(0, 10), a])
       )
 
-      const empWorkingDays = getWorkingDaysInPeriod(periodStart, periodEnd, empOffDayRules, empWeeklyOffs, holidays, workingDayOverrides)
+      // Same LOP rules and per-day rate (monthly CTC ÷ calendar days) as payroll,
+      // counting only from the joining date for mid-period joiners.
+      const lop = computePeriodLop({
+        periodStart, periodEnd,
+        dateOfJoining: emp.date_of_joining,
+        attendance: empAttendance,
+        offDayRules: empOffDayRules,
+        weeklyOffs: empWeeklyOffs,
+        holidays,
+      })
+      const empWorkingDays = lop.workingDays
+      const joinIso = effectiveJoinDate(emp.date_of_joining, empAttendance)?.toISOString().slice(0, 10) ?? ''
       let presentDays = 0, absentDays = 0, lateDays = 0, halfDays = 0
       let holidayCount = 0, weeklyOffCount = 0, leaveDays = 0
 
@@ -129,22 +141,28 @@ export async function GET(
         const rec = attMap.get(ds)
 
         let cell: string
-        if (rec) {
+        if (joinIso && ds < joinIso) {
+          cell = ''   // before joining — not counted at all
+        } else if (rec) {
+          // Codes: P, HD, L, A, WO, Holiday (src/lib/attendance-codes.ts)
+          cell = statusToCode(rec.status)
           switch (rec.status) {
-            case 'present':     cell = 'P';    presentDays++;  break
-            case 'late':        cell = `L(${rec.late_by_minutes ?? 0}m)`; lateDays++; presentDays++; break
-            case 'half_day':    cell = 'HD';   halfDays++;     break
-            case 'holiday':     cell = 'HOL';  holidayCount++; break
-            case 'weekly_off':  cell = 'OFF';  weeklyOffCount++;break
-            case 'absent':      cell = 'A';    absentDays++;   break
-            case 'leave':       cell = 'LV';   leaveDays++;    break
-            default:            cell = rec.status.toUpperCase()
+            case 'late':        lateDays++; presentDays++; break
+            case 'present':
+            case 'pending_review':
+            case 'wfh':         presentDays++;    break
+            case 'half_day':    halfDays++;       break
+            case 'holiday':     holidayCount++;   break
+            case 'weekly_off':
+            case 'weekend':     weeklyOffCount++; break
+            case 'absent':      absentDays++;     break
+            case 'leave':       leaveDays++;      break
           }
         } else if (isHoliday && !isWorkDay) {
-          cell = `HOL(${holidayNames.get(ds) ?? ''})`
+          cell = ATTENDANCE_CODE.HOLIDAY
           holidayCount++
         } else if (isWeekOff && !isWorkDay) {
-          cell = 'OFF'
+          cell = ATTENDANCE_CODE.WEEK_OFF
           weeklyOffCount++
         } else {
           cell = 'A'
@@ -156,13 +174,13 @@ export async function GET(
         row[label] = cell
       }
 
-      const effectivePresent = presentDays + halfDays * 0.5
-      const lopDays = Math.max(0, empWorkingDays - effectivePresent)
+      const { effectivePresentDays: effectivePresent, lopDays } = lop
       const ctcMonthly = emp.ctc_annual ? Number(emp.ctc_annual) / 12 : 0
-      const lopDeduction = ctcMonthly > 0 && empWorkingDays > 0
-        ? Math.round((lopDays / empWorkingDays) * ctcMonthly)
+      const lopDeduction = ctcMonthly > 0 && dateStrings.length > 0
+        ? Math.round((ctcMonthly / dateStrings.length) * lopDays)
         : 0
 
+      row['Days Before Joining'] = lop.preJoinDays
       row['Present'] = presentDays
       row['Late']    = lateDays
       row['Half Day']= halfDays

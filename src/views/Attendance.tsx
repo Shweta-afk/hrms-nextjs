@@ -25,6 +25,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "sonner";
+import { statusToCode } from "@/lib/attendance-codes";
 
 interface AttendanceRecord {
   id: string;
@@ -1259,8 +1260,8 @@ const Attendance = () => {
               }
               const cellLabel = (r: AttendanceRecord | undefined) => {
                 if (!r) return ''
-                const s = r.is_late ? 'late' : r.status
-                return ({ present: 'P', late: 'L', absent: 'A', half_day: '½', holiday: 'H', weekly_off: '–' } as Record<string, string>)[s] ?? '?'
+                // Same codes as the uploaded/exported sheets (late = P, shown in amber)
+                return statusToCode(r.status)
               }
               if (empRows.length === 0) return (
                 <p className="text-sm text-muted-foreground text-center py-10">No attendance records for this month</p>
@@ -1328,11 +1329,12 @@ const Attendance = () => {
                   <div className="flex items-center gap-4 px-4 py-3 text-[11px] text-muted-foreground border-t border-border flex-wrap">
                     {[
                       { label: 'P = Present', cls: 'bg-kpi-green/20 text-kpi-green' },
-                      { label: 'L = Late',    cls: 'bg-kpi-amber/20 text-kpi-amber' },
+                      { label: 'P = Late',    cls: 'bg-kpi-amber/20 text-kpi-amber' },
+                      { label: 'HD = Half Day',cls: 'bg-kpi-amber/10 text-kpi-amber' },
+                      { label: 'L = Leave',   cls: 'bg-muted text-muted-foreground' },
                       { label: 'A = Absent',  cls: 'bg-kpi-red/20 text-kpi-red' },
-                      { label: 'H = Holiday', cls: 'bg-muted text-muted-foreground' },
-                      { label: '½ = Half Day',cls: 'bg-kpi-amber/10 text-kpi-amber' },
-                      { label: '– = Off',     cls: 'bg-muted/50 text-muted-foreground/50' },
+                      { label: 'WO = Week Off', cls: 'bg-muted/50 text-muted-foreground/50' },
+                      { label: 'Holiday',     cls: 'bg-muted text-muted-foreground' },
                     ].map(l => (
                       <span key={l.label} className={`px-2 py-0.5 rounded font-medium ${l.cls}`}>{l.label}</span>
                     ))}

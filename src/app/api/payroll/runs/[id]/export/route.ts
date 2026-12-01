@@ -2,6 +2,9 @@ import { NextRequest, NextResponse } from 'next/server'
 import { requireAdmin } from '@/lib/auth'
 import { prisma } from '@/lib/prisma'
 import { safeDecrypt } from '@/lib/encryption'
+import { ATTENDANCE_CODE } from '@/lib/attendance-codes'
+import { isScheduledOffDay, type OffDayRule } from '@/lib/payroll/shift-schedule'
+import { effectiveJoinDate } from '@/lib/payroll/lop'
 
 // Convert 0-based column index to Excel column letter (A, B, ..., Z, AA, AB, ...)
 function colLetter(idx: number): string {
@@ -63,8 +66,10 @@ export async function GET(
           select: {
             id: true, emp_code: true, first_name: true, last_name: true,
             bank_details: true,
+            date_of_joining: true,
             designation: { select: { name: true } },
             department:  { select: { name: true } },
+            shift_group: { select: { weekly_offs: true, off_day_rules: true } },
           },
         },
       },
@@ -81,6 +86,24 @@ export async function GET(
     const latePenaltyCfg = settings.late_penalty as { enabled?: boolean; tiers?: LateTier[] } | undefined
     const latePenaltyEnabled = latePenaltyCfg?.enabled === true
     const lateTiers: LateTier[] = latePenaltyCfg?.tiers ?? []
+
+    // Week offs + HRMS holidays, so days with no attendance record show
+    // WO / Holiday instead of being guessed from Sat/Sun.
+    const workWeekDays = (settings.work_week_days as number) ?? 5
+    const orgWeeklyOffs: number[] = Array.isArray(settings.weekly_offs)
+      ? (settings.weekly_offs as number[])
+      : workWeekDays >= 6 ? [0] : [0, 6]
+    const holidays = await prisma.holiday.findMany({
+      where: { org_id: session.user.org_id, date: { gte: periodStart, lte: periodEnd } },
+      select: { date: true, type: true },
+    })
+    const holidayDates = new Set<string>()
+    const workingDayOverrides = new Set<string>()
+    for (const h of holidays) {
+      const ds = new Date(h.date).toISOString().slice(0, 10)
+      if (h.type === 'working_day') workingDayOverrides.add(ds)
+      else holidayDates.add(ds)
+    }
 
     // Load all attendance in one query
     const employeeIds = payslips.map(p => p.employee.id)
@@ -136,7 +159,10 @@ export async function GET(
     C.IFSC           = C.ACCOUNT_NO + 1
     C.FINAL_REMARK   = C.IFSC + 1
     C.REMARK_DETAILS = C.FINAL_REMARK + 1
-    const TOTAL_COLS = C.REMARK_DETAILS + 1
+    // What the system had when this file was exported. The upload compares
+    // "To be Credited" against it to tell whether HR typed a new amount.
+    C.SYSTEM_NET     = C.REMARK_DETAILS + 1
+    const TOTAL_COLS = C.SYSTEM_NET + 1
 
     // ── Period label for sheet name and header ─────────────────────────────
     const fmtShort = (d: Date) =>
@@ -173,6 +199,7 @@ export async function GET(
       'Deductions if any', 'Salary Advance', 'Previous Salary add',
       'To be Credited', 'Total Deduction', 'Adjustment',
       'Beneficiary Name', 'Account No.', 'IFSC Code', 'Final Remark', 'Remark Details',
+      'System Net (do not edit)',
     ]
     for (let c = 0; c < headers.length; c++) {
       ws[`${colLetter(c)}1`] = { t: 's', v: headers[c] }
@@ -195,13 +222,19 @@ export async function GET(
 
       let presentCount = 0, absentCount = 0, halfDayCount = 0, paidLeaveCount = 0, wfhCount = 0, lateCount = 0
 
+      const joinIso = effectiveJoinDate(emp.date_of_joining, empAtt)?.toISOString().slice(0, 10) ?? ''
       const dailyVals = dateStrings.map(ds => {
+        if (joinIso && ds < joinIso) return ''   // before joining — not counted, not LOP
         const rec = attMap.get(ds)
         if (!rec) {
-          const dow = new Date(ds + 'T00:00:00Z').getUTCDay()
-          if (dow === 0 || dow === 6) return ''
+          if (!workingDayOverrides.has(ds)) {
+            if (holidayDates.has(ds)) return ATTENDANCE_CODE.HOLIDAY
+            const offRules = emp.shift_group?.off_day_rules as OffDayRule[] | null | undefined
+            const offs = (emp.shift_group?.weekly_offs as number[] | undefined) ?? orgWeeklyOffs
+            if (isScheduledOffDay(new Date(ds + 'T00:00:00Z'), offRules, offs)) return ATTENDANCE_CODE.WEEK_OFF
+          }
           absentCount++
-          return 'A'
+          return ATTENDANCE_CODE.ABSENT
         }
         switch (rec.status) {
           case 'present':
@@ -212,23 +245,26 @@ export async function GET(
             if (rec.late_by_minutes >= lateMinThreshold) lateCount++
             presentCount++
             return 'P'
+          case 'pending_review':
+            presentCount++
+            return ATTENDANCE_CODE.PRESENT
           case 'half_day':
             halfDayCount++
-            return 'Half Day'
+            return ATTENDANCE_CODE.HALF_DAY
           case 'wfh':
             wfhCount++
-            return 'HD'  // weekend/holiday half-day working — matches HR template
+            return ATTENDANCE_CODE.WFH
           case 'leave':
             paidLeaveCount++
-            return 'L'
+            return ATTENDANCE_CODE.LEAVE
           case 'absent':
             absentCount++
-            return 'A'
+            return ATTENDANCE_CODE.ABSENT
           case 'holiday':
-            return 'H'
+            return ATTENDANCE_CODE.HOLIDAY
           case 'weekly_off':
           case 'weekend':
-            return ''
+            return ATTENDANCE_CODE.WEEK_OFF
           default:
             return rec.status.toUpperCase()
         }
@@ -345,6 +381,7 @@ export async function GET(
       setStr(C.IFSC,           row, bank?.ifsc_code ?? '')
       setStr(C.FINAL_REMARK,   row, ps.is_manually_adjusted ? 'Adjusted' : '')
       setStr(C.REMARK_DETAILS, row, ps.adjustment_note ?? '')
+      setNum(C.SYSTEM_NET,     row, Math.round(Number(ps.net_salary)))
     })
 
     // Sheet dimensions
@@ -357,7 +394,7 @@ export async function GET(
       { wch: 8 },   // Code
       { wch: 24 },  // Name
       { wch: 18 },  // Designation
-      ...dailyHeaders.map(() => ({ wch: 6 })), // daily columns
+      ...dailyHeaders.map(() => ({ wch: 8 })), // daily columns (fits "Holiday")
       { wch: 11 },  // Total Present
       { wch: 11 },  // Total Absent
       { wch: 13 },  // Total Half Day
@@ -386,6 +423,7 @@ export async function GET(
       { wch: 14 },  // IFSC Code
       { wch: 14 },  // Final Remark
       { wch: 20 },  // Remark Details
+      { wch: 22 },  // System Net (do not edit)
     ]
 
     // Freeze first row + first 4 columns (Sr, Code, Name, Designation)

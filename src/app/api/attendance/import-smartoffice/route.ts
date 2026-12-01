@@ -2,6 +2,21 @@ import { NextRequest, NextResponse } from 'next/server'
 import { requireAdmin } from '@/lib/auth'
 import { prisma } from '@/lib/prisma'
 import * as XLSX from 'xlsx' // server-side only — helper fns use XLSX.WorkSheet types
+import { codeToStatus } from '@/lib/attendance-codes'
+
+// Collects status codes the sheet used that we don't recognise, so HR is told
+// instead of those days silently disappearing (and turning into LOP).
+function unknownCodeCollector() {
+  const counts = new Map<string, number>()
+  return {
+    note(code: string) { counts.set(code, (counts.get(code) ?? 0) + 1) },
+    messages(): string[] {
+      if (counts.size === 0) return []
+      const list = [...counts].map(([c, n]) => `"${c}" (${n})`).join(', ')
+      return [`Unrecognised status codes skipped: ${list}. Use P, HD, L, A, WO or Holiday.`]
+    },
+  }
+}
 
 const MONTH_MAP: Record<string, number> = {
   Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5,
@@ -92,6 +107,7 @@ async function parseMonthlyBasic(
   const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: '' }) as any[][]
   const errors: string[] = []
   const records: UpsertData[] = []
+  const unknown = unknownCodeCollector()
 
   const period = findPeriod(rows)
   if (!period) return { records: [], errors: ['Period not found in Monthly Basic report'] }
@@ -120,15 +136,10 @@ async function parseMonthlyBasic(
     const employeeId = empMap.get(empCode.toUpperCase()) ?? ''
 
     for (const [col, date] of colDateMap) {
-      const val = String(row[col] ?? '').trim().toUpperCase()
-      let status: string
-      if (val === 'P') status = 'present'
-      else if (val === 'A' || val === 'ABSENT') status = 'absent'
-      else if (val === 'HD') status = 'wfh'            // weekend/holiday half-day = full salary day
-      else if (val === 'HALF DAY' || val === 'HALFDAY') status = 'half_day'
-      else if (val === 'WFH') status = 'wfh'
-      else if (val === 'L' || val === 'LEAVE') status = 'leave'
-      else continue
+      const val = String(row[col] ?? '').trim()
+      if (!val) continue
+      const status = codeToStatus(val)
+      if (!status) { unknown.note(val); continue }
 
       records.push({
         employeeId,
@@ -147,6 +158,7 @@ async function parseMonthlyBasic(
     }
   }
 
+  errors.push(...unknown.messages())
   return { records, errors }
 }
 
@@ -172,6 +184,7 @@ async function parseMonthlyDetails(
   const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: '' }) as any[][]
   const errors: string[] = []
   const records: UpsertData[] = []
+  const unknown = unknownCodeCollector()
 
   const period = findPeriod(rows)
   if (!period) return { records: [], errors: ['Period not found in Monthly Details report'] }
@@ -203,16 +216,10 @@ async function parseMonthlyDetails(
     const statRow  = rows[i + 10] ?? []
 
     for (const [col, date] of colDateMap) {
-      const rawStatus = String(statRow[col] ?? '').trim().toUpperCase()
-      if (!rawStatus || rawStatus === '') continue
-      let statusStr: string
-      if (rawStatus === 'P') statusStr = 'present'
-      else if (rawStatus === 'A' || rawStatus === 'ABSENT') statusStr = 'absent'
-      else if (rawStatus === 'HD') statusStr = 'wfh'
-      else if (rawStatus === 'HALF DAY' || rawStatus === 'HALFDAY') statusStr = 'half_day'
-      else if (rawStatus === 'WFH') statusStr = 'wfh'
-      else if (rawStatus === 'L' || rawStatus === 'LEAVE') statusStr = 'leave'
-      else continue
+      const rawStatus = String(statRow[col] ?? '').trim()
+      if (!rawStatus) continue
+      const statusStr = codeToStatus(rawStatus)
+      if (!statusStr) { unknown.note(rawStatus); continue }
 
       const firstIn = buildDateTime(date, String(inRow[col] ?? ''))
       const lastOut = buildDateTime(date, String(outRow[col] ?? ''))
@@ -241,6 +248,7 @@ async function parseMonthlyDetails(
     i += 11  // advance past this block
   }
 
+  errors.push(...unknown.messages())
   return { records, errors }
 }
 
@@ -256,6 +264,7 @@ async function parseDailyBasic(
   const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: '' }) as any[][]
   const errors: string[] = []
   const records: UpsertData[] = []
+  const unknown = unknownCodeCollector()
 
   // Find report date from header rows
   let reportDate: Date | null = null
@@ -301,15 +310,13 @@ async function parseDailyBasic(
     const empName = String(row[3] ?? '').trim() || empCode
     const employeeId = empMap.get(empCode.toUpperCase()) ?? ''
 
-    const rawStatus = String(row[17] ?? '').trim().toUpperCase()
-    let status: string
-    if (rawStatus === 'P') status = 'present'
-    else if (rawStatus === 'A' || rawStatus === 'ABSENT') status = 'absent'
-    else if (rawStatus === 'HD') status = 'wfh'
-    else if (rawStatus === 'HALF DAY' || rawStatus === 'HALFDAY') status = 'half_day'
-    else if (rawStatus === 'WFH') status = 'wfh'
-    else if (rawStatus === 'L' || rawStatus === 'LEAVE') status = 'leave'
-    else status = 'absent'
+    const rawStatus = String(row[17] ?? '').trim()
+    let status = codeToStatus(rawStatus)
+    if (!status) {
+      // Daily report: a row with no/unknown status is still a working day → absent
+      if (rawStatus) unknown.note(rawStatus)
+      status = 'absent'
+    }
 
     const firstIn = buildDateTime(reportDate, String(row[8] ?? ''))
     const lastOut = buildDateTime(reportDate, String(row[9] ?? ''))
@@ -348,6 +355,7 @@ async function parseDailyBasic(
     })
   }
 
+  errors.push(...unknown.messages())
   return { records, errors }
 }
 
@@ -440,10 +448,13 @@ export async function POST(req: NextRequest) {
     // ── Auto-create employees whose emp_code wasn't in the HR master ──
     // Collect unique unknown codes with best-effort names (deduplicated).
     const unknownCodes = new Map<string, string>() // empCode.toUpperCase() → empName
+    const firstDateByCode = new Map<string, Date>() // earliest date in the file per unknown code
     for (const rec of records) {
-      if (!rec.employeeId && !unknownCodes.has(rec.empCode.toUpperCase())) {
-        unknownCodes.set(rec.empCode.toUpperCase(), rec.empName)
-      }
+      if (rec.employeeId) continue
+      const key = rec.empCode.toUpperCase()
+      if (!unknownCodes.has(key)) unknownCodes.set(key, rec.empName)
+      const prev = firstDateByCode.get(key)
+      if (!prev || rec.date < prev) firstDateByCode.set(key, rec.date)
     }
 
     let autoCreated = 0
@@ -467,7 +478,9 @@ export async function POST(req: NextRequest) {
               first_name: firstName,
               last_name: lastName,
               email: `${empCode.toLowerCase()}@imported.local`,
-              date_of_joining: new Date(),
+              // Earliest day in the file, not "today" — otherwise payroll would
+              // treat every earlier day as before-joining.
+              date_of_joining: firstDateByCode.get(empCode) ?? new Date(),
               employment_type: 'full_time',
               status: 'active',
             },
