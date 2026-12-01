@@ -48,8 +48,8 @@ export async function GET(
       cur.setUTCDate(cur.getUTCDate() + 1)
     }
     const dateStrings = allDates.map(d => d.toISOString().slice(0, 10))
-    // Total days = actual calendar days in the payroll period (e.g. 21 Apr–20 May = 30)
-    const totalDays = Math.round((periodEnd.getTime() - periodStart.getTime()) / 86_400_000)
+    // Total days = actual calendar days in the payroll period (e.g. 1–31 Dec = 31)
+    const totalDays = dateStrings.length
 
     // Daily column headers: "21-Tue", "22-Wed", ...
     const dailyHeaders = allDates.map(d => {
@@ -82,10 +82,14 @@ export async function GET(
       select: { settings: true },
     })
     const settings = (org?.settings ?? {}) as Record<string, unknown>
-    type LateTier = { from_min: number; to_min: number | null; deduction_pct?: number; is_half_day?: boolean }
-    const latePenaltyCfg = settings.late_penalty as { enabled?: boolean; tiers?: LateTier[] } | undefined
+    // Late penalty — the same settings and rule payroll uses (Settings → Payroll →
+    // Late Penalty): lates under the grace period are ignored, and every N
+    // qualifying lates deducts half a day.
+    const latePenaltyCfg = settings.late_penalty as
+      { enabled?: boolean; min_minutes?: number; marks_per_half_day?: number } | undefined
     const latePenaltyEnabled = latePenaltyCfg?.enabled === true
-    const lateTiers: LateTier[] = latePenaltyCfg?.tiers ?? []
+    const lateGraceMinutes = latePenaltyCfg?.min_minutes ?? 15
+    const lateMarksPerHalfDay = latePenaltyCfg?.marks_per_half_day ?? 3
 
     // Week offs + HRMS holidays, so days with no attendance record show
     // WO / Holiday instead of being guessed from Sat/Sun.
@@ -218,9 +222,8 @@ export async function GET(
       const attMap = new Map(empAtt.map(a => [new Date(a.date).toISOString().slice(0, 10), a]))
 
       // Only count as "Late Mark" if it meets the first penalty tier threshold
-      const lateMinThreshold = lateTiers.length > 0 ? Math.min(...lateTiers.map(t => t.from_min)) : 1
 
-      let presentCount = 0, absentCount = 0, halfDayCount = 0, paidLeaveCount = 0, wfhCount = 0, lateCount = 0
+      let presentCount = 0, absentCount = 0, halfDayCount = 0, paidLeaveCount = 0, wfhCount = 0
 
       const joinIso = effectiveJoinDate(emp.date_of_joining, empAtt)?.toISOString().slice(0, 10) ?? ''
       const dailyVals = dateStrings.map(ds => {
@@ -238,13 +241,9 @@ export async function GET(
         }
         switch (rec.status) {
           case 'present':
-            if (rec.is_late && rec.late_by_minutes >= lateMinThreshold) lateCount++
-            presentCount++
-            return 'P'
           case 'late':
-            if (rec.late_by_minutes >= lateMinThreshold) lateCount++
             presentCount++
-            return 'P'
+            return ATTENDANCE_CODE.PRESENT
           case 'pending_review':
             presentCount++
             return ATTENDANCE_CODE.PRESENT
@@ -274,26 +273,19 @@ export async function GET(
       const salaryDays = presentCount + wfhCount + paidLeaveCount + halfDayCount
 
       const actualSalary = Number(ps.gross_salary)
-      const perDayApprox = totalDays > 0 ? actualSalary / totalDays : 0
 
-      // Apply late penalty policy from org settings
-      let circleCount = 0       // lates that trigger a half-day deduction (is_half_day tiers)
-      let lateDirectDed = 0     // direct money deduction from deduction_pct tiers
-
-      if (latePenaltyEnabled && lateTiers.length > 0) {
-        for (const rec of empAtt) {
-          if (!rec.is_late || !rec.late_by_minutes) continue
-          const tier = lateTiers.find(
-            t => rec.late_by_minutes >= t.from_min && (t.to_min === null || rec.late_by_minutes <= t.to_min)
-          )
-          if (!tier) continue
-          if (tier.is_half_day) {
-            circleCount++
-          } else if (tier.deduction_pct) {
-            lateDirectDed += Math.round(perDayApprox * tier.deduction_pct / 100)
-          }
-        }
-      }
+      // Late marks — counted exactly as payroll counts them
+      //   Total Late Mark = lates at or above the grace period
+      //   Circle Count    = half days deducted for them (every N marks → 1),
+      //                     0 when the late penalty is switched off
+      const lateCount = empAtt.filter(r => r.is_late && (r.late_by_minutes ?? 0) >= lateGraceMinutes).length
+      const circleCount = latePenaltyEnabled && lateMarksPerHalfDay > 0
+        ? Math.floor(lateCount / lateMarksPerHalfDay)
+        : 0
+      // The amount actually deducted on the payslip, so the file matches it
+      const latePenaltyAmount = Math.round(
+        Number((ps.deductions as Record<string, number> | null)?.['Late Penalty'] ?? 0)
+      )
 
       // Column letters for formulas
       const Rn = row
@@ -336,8 +328,8 @@ export async function GET(
       setFormula(C.PER_DAY, row, `${cActSalary}${Rn}/${cTotDays}${Rn}`)
       setFormula(C.TOT_SALARY, row, `${cPerDay}${Rn}*${cSalDays}${Rn}`)
       setFormula(C.ACT_HALF_DAY, row, `${cPerDay}${Rn}*${cHdCount}${Rn}*0.5`)
-      setFormula(C.HD_LATE_DED, row, `${colLetter(C.CIRCLE_COUNT)}${Rn}*0.5*${cPerDay}${Rn}`)
-      setNum(C.LATE_DED, row, lateDirectDed)
+      setNum(C.HD_LATE_DED, row, latePenaltyAmount)
+      setNum(C.LATE_DED, row, 0)   // payroll has no per-minute late deduction
 
       // Net Salary: write the ACTUAL payslip net as a value, not a formula.
       //
