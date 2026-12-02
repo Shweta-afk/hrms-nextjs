@@ -55,6 +55,7 @@ export async function GET(req: NextRequest) {
         original_earnings: true,
         original_deductions: true,
         payroll_run_id: true,
+        payroll_run: { select: { period_from: true, period_to: true } },
         employee: {
           select: {
             id: true,

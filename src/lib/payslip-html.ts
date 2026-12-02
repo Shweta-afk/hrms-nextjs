@@ -38,9 +38,28 @@ function numberToWords(n: number): string {
   return convert(Math.round(n)) + ' Rupees Only'
 }
 
+/**
+ * "21 Aug 2026 – 20 Sep 2026" from the payroll run's period. Runs without
+ * a custom period fall back to the calendar month (1st – last day).
+ */
+export function formatPayPeriod(
+  month: number,
+  year: number,
+  periodFrom?: string | Date | null,
+  periodTo?: string | Date | null,
+): string {
+  const from = periodFrom ? new Date(periodFrom) : new Date(Date.UTC(year, month - 1, 1))
+  const to   = periodTo   ? new Date(periodTo)   : new Date(Date.UTC(year, month, 0))
+  const fmt = (d: Date) => d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' })
+  return `${fmt(from)} – ${fmt(to)}`
+}
+
 export interface PayslipData {
   month: number
   year: number
+  /** Payroll run's period (e.g. 21 Aug – 20 Sep); calendar month if absent */
+  period_from?: string | Date | null
+  period_to?: string | Date | null
   working_days: number
   present_days: number
   // Saved at payroll time; null/undefined on older payslips (then estimated)
@@ -90,6 +109,7 @@ export function buildPayslipHtml(
 ): string {
   const emp       = payslip.employee
   const monthLabel = `${MONTH_NAMES[payslip.month - 1]} ${payslip.year}`
+  const periodLabel = formatPayPeriod(payslip.month, payslip.year, payslip.period_from, payslip.period_to)
   const presentDays = Number(payslip.present_days)
   // Use the counts payroll saved. Older payslips don't have them, so fall back
   // to splitting present_days (which can't see an even number of half days).
@@ -283,7 +303,7 @@ ${draftBanner}
   </div>
 </div>
 
-<div class="banner">PAY SLIP FOR THE MONTH OF ${monthLabel.toUpperCase()}</div>
+<div class="banner">PAY SLIP FOR THE MONTH OF ${monthLabel.toUpperCase()}<br><span style="font-size:11px;font-weight:normal;letter-spacing:0">Pay period: ${periodLabel}</span></div>
 
 <table style="margin-bottom:10px"><tbody>
   <tr>
@@ -296,7 +316,7 @@ ${draftBanner}
   </tr>
   <tr>
     <td class="lbl">Date of Joining</td><td class="val">${doiStr}</td>
-    <td class="lbl">Pay Period</td><td class="val">${monthLabel}</td>
+    <td class="lbl">Pay Period</td><td class="val">${periodLabel}</td>
   </tr>
   ${statutoryRows}
 </tbody></table>

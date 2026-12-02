@@ -5,7 +5,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Button } from "@/components/ui/button";
 import { Download, Printer, Loader2, FileText } from "lucide-react";
 import { toast } from "sonner";
-import { buildPayslipHtml } from "@/lib/payslip-html";
+import { buildPayslipHtml, formatPayPeriod } from "@/lib/payslip-html";
 
 interface Payslip {
   id: string;
@@ -33,7 +33,7 @@ interface Payslip {
     bank_details?: { bank_name?: string; account_number?: string; ifsc_code?: string } | null;
     statutory_info_decrypted?: { pan_number?: string; uan_number?: string; pf_number?: string; aadhar_number?: string } | null;
   };
-  payroll_run: { month: number; year: number; status: string };
+  payroll_run?: { month?: number; year?: number; status?: string; period_from?: string | null; period_to?: string | null };
   is_manually_adjusted: boolean;
   original_earnings: Record<string, number> | null;
   original_deductions: Record<string, number> | null;
@@ -139,6 +139,8 @@ export default function PayslipPage() {
     const html = buildPayslipHtml(
       {
         ...payslip,
+        period_from:          payslip.payroll_run?.period_from,
+        period_to:            payslip.payroll_run?.period_to,
         statutory:            payslip.employee.statutory_info_decrypted ?? undefined,
         bank:                 payslip.employee.bank_details             ?? undefined,
         is_manually_adjusted: payslip.is_manually_adjusted,
@@ -241,6 +243,9 @@ export default function PayslipPage() {
             {/* Banner */}
             <div className="bg-[#1a3a6b] text-white text-center py-2.5 text-sm font-bold tracking-widest">
               PAY SLIP FOR THE MONTH OF {MONTH_NAMES[payslip.month - 1].toUpperCase()} {payslip.year}
+              <div className="text-[11px] font-normal tracking-normal opacity-90 mt-0.5">
+                Pay period: {formatPayPeriod(payslip.month, payslip.year, payslip.payroll_run?.period_from, payslip.payroll_run?.period_to)}
+              </div>
             </div>
 
             <div className="p-6 space-y-5">
@@ -250,7 +255,7 @@ export default function PayslipPage() {
                   {[
                     ['Employee Code', payslip.employee.emp_code, 'Department', payslip.employee.department?.name ?? '—'],
                     ['Employee Name', <strong>{payslip.employee.first_name} {payslip.employee.last_name}</strong>, 'Designation', payslip.employee.designation?.name ?? '—'],
-                    ['Date of Joining', payslip.employee.date_of_joining ? new Date(payslip.employee.date_of_joining).toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'}) : '—', 'Pay Period', `${MONTH_NAMES[payslip.month-1]} ${payslip.year}`],
+                    ['Date of Joining', payslip.employee.date_of_joining ? new Date(payslip.employee.date_of_joining).toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'}) : '—', 'Pay Period', formatPayPeriod(payslip.month, payslip.year, payslip.payroll_run?.period_from, payslip.payroll_run?.period_to)],
                   ].map(([l1, v1, l2, v2], i) => (
                     <tr key={i}>
                       <td className="border border-gray-200 bg-gray-50 text-gray-500 text-xs px-3 py-2 w-[22%]">{l1}</td>

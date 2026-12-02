@@ -70,6 +70,8 @@ interface PayrollRun {
   total_gross: number;
   total_deductions: number;
   total_net: number;
+  period_from?: string | null;
+  period_to?: string | null;
   payslips: { id: string }[];
 }
 
@@ -374,6 +376,8 @@ const Payroll = () => {
       {
         month:        payslip.month,
         year:         payslip.year,
+        period_from:  run?.period_from,
+        period_to:    run?.period_to,
         working_days: payslip.working_days,
         present_days: payslip.present_days,
         full_days:    payslip.full_days,

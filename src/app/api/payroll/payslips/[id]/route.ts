@@ -48,7 +48,7 @@ export async function GET(
           },
         },
         payroll_run: {
-          select: { id: true, month: true, year: true, status: true },
+          select: { id: true, month: true, year: true, status: true, period_from: true, period_to: true },
         },
       },
     })
