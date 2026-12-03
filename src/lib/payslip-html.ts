@@ -163,7 +163,7 @@ export function buildPayslipHtml(
 
   // Compute what HR changed vs what payroll originally calculated:
   //   concessions  = deductions reduced/waived  (e.g. LOP ₹3,000 → ₹0)
-  //   additions    = earnings added/increased    (e.g. Incentive ₹0 → ₹5,000)
+  //   additions    = earnings added/increased    (e.g. Previous Salary ₹0 → ₹460); incentives excluded
   const concessionEntries: [string, number][] = []
   const additionEntries:   [string, number][] = []
 
@@ -183,6 +183,7 @@ export function buildPayslipHtml(
       const currEarn = payslip.earnings as Record<string, number>
       const allEarnKeys = Array.from(new Set([...Object.keys(origEarn), ...Object.keys(currEarn)]))
       for (const key of allEarnKeys) {
+        if (/incentive/i.test(key)) continue   // a normal earning, not an HR correction
         const origAmt = Math.round(origEarn[key] ?? 0)
         const currAmt = Math.round(currEarn[key] ?? 0)
         if (currAmt > origAmt) {
