@@ -126,10 +126,6 @@ const EditPayslipModal = ({ payslip, open, onOpenChange, onSaved }: Props) => {
     // practice the Save button only renders when payslip is non-null, but
     // we re-check explicitly to keep the type-flow honest.
     if (!payslip) return
-    if (reason.trim().length < 10) {
-      toast.error('Reason is required (at least 10 characters)')
-      return
-    }
     // Collapse rows to {label: amount}. Server also filters zero / negative
     // / blank labels, but we do it client-side too so the request payload
     // matches what'll actually be stored.
@@ -145,6 +141,17 @@ const EditPayslipModal = ({ payslip, open, onOpenChange, onSaved }: Props) => {
     }
     const earnings   = collapse(earningRows)
     const deductions = collapse(deductionRows)
+
+    // A reason is needed when a line item changes; waivers alone don't need one
+    const sameAs = (a: Record<string, number>, saved: Record<string, number>) => {
+      const b = Object.fromEntries(Object.entries(saved).filter(([, v]) => Math.round(v) > 0).map(([k, v]) => [k, Math.round(v)]))
+      return Object.keys(a).length === Object.keys(b).length && Object.entries(a).every(([k, v]) => b[k] === v)
+    }
+    const linesChanged = !sameAs(earnings, payslip.earnings) || !sameAs(deductions, payslip.deductions)
+    if (linesChanged && reason.trim().length < 10) {
+      toast.error('Reason is required when you change a line (at least 10 characters)')
+      return
+    }
 
     setSaving(true)
     try {
@@ -310,7 +317,7 @@ const EditPayslipModal = ({ payslip, open, onOpenChange, onSaved }: Props) => {
                     onChange={e => setLopWaivedDays(e.target.value)} className="h-9 text-right tabular-nums" />
                 </div>
                 <div className="space-y-1">
-                  <Label className="text-xs">Waiver reason</Label>
+                  <Label className="text-xs">Waiver reason (optional)</Label>
                   <Input value={waiverReason} placeholder="e.g. Late marks excused"
                     onChange={e => setWaiverReason(e.target.value)} className="h-9" />
                 </div>
@@ -334,7 +341,7 @@ const EditPayslipModal = ({ payslip, open, onOpenChange, onSaved }: Props) => {
 
             {/* ── Reason ─────────────────────────────────────────────────── */}
             <div className="space-y-1.5 mt-4">
-              <Label>Reason <span className="text-destructive">*</span></Label>
+              <Label>Reason <span className="text-muted-foreground font-normal">(needed when you change a line; optional for waivers)</span></Label>
               <Textarea
                 value={reason}
                 onChange={e => setReason(e.target.value)}

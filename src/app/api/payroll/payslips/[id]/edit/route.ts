@@ -23,8 +23,8 @@ import {
  *   {
  *     earnings:   { [label: string]: number },
  *     deductions: { [label: string]: number },
- *     reason:     string  // required, ≥10 chars — stored on adjustment_note
- *     waivers?:   { late_penalty: number, lop_days: number, reason?: string }
+ *     reason:     string  // ≥10 chars when a line item changes; optional for waivers only
+ *     waivers?:   { late_penalty: number, lop_days: number, reason?: string }  // reason optional
  *   }
  *
  * Waivers: the deductions sent are what HR sees (earlier waivers already
@@ -64,12 +64,6 @@ export async function PATCH(
     }
 
     const reason = (body.reason ?? '').trim()
-    if (reason.length < 10) {
-      return NextResponse.json(
-        { success: false, error: 'Reason is required (at least 10 characters)' },
-        { status: 400 }
-      )
-    }
     if (!body.earnings || typeof body.earnings !== 'object') {
       return NextResponse.json(
         { success: false, error: 'earnings object is required' },
@@ -123,6 +117,20 @@ export async function PATCH(
     const newEarnings   = normalize(body.earnings)
     let newDeductions   = normalize(body.deductions)
 
+    // A reason is needed when HR changes a line item. Waivers alone don't need
+    // one (their own reason is optional too).
+    const sameLines = (a: Record<string, number>, b: Record<string, number>) =>
+      Object.keys(a).length === Object.keys(b).length && Object.entries(a).every(([k, v]) => b[k] === v)
+    const linesChanged =
+      !sameLines(newEarnings, normalize(payslip.earnings as Record<string, unknown>)) ||
+      !sameLines(newDeductions, normalize(payslip.deductions as Record<string, unknown>))
+    if ((linesChanged || !body.waivers) && reason.length < 10) {
+      return NextResponse.json(
+        { success: false, error: 'Reason is required when you change a line (at least 10 characters)' },
+        { status: 400 }
+      )
+    }
+
     // ── Waivers (omitted by older clients → left exactly as saved) ──
     let newWaivers: PayslipWaivers | null | undefined
     if (body.waivers && typeof body.waivers === 'object') {
@@ -130,7 +138,7 @@ export async function PATCH(
       const req: WaiverRequest = {
         latePenalty: Number(body.waivers.late_penalty ?? 0),
         lopDays:     Number(body.waivers.lop_days ?? 0),
-        reason:      String(body.waivers.reason ?? '').trim() || saved?.reason || reason,
+        reason:      String(body.waivers.reason ?? '').trim() || null,   // optional
       }
       const restored = withoutWaivers(newDeductions, saved)
       // What the system charged, before any HR change
@@ -188,7 +196,7 @@ export async function PATCH(
         original_deductions:  (origDeductions ?? Prisma.DbNull) as Prisma.InputJsonValue | typeof Prisma.DbNull,
         original_net_salary:  origNet,
         ...(newWaivers ? { waivers: newWaivers as unknown as Prisma.InputJsonValue } : {}),
-        adjustment_note:      reason,
+        adjustment_note:      reason || payslip.adjustment_note || 'Waiver recorded by HR',
       },
     })
 
