@@ -1,3 +1,5 @@
+import { deductionChanges } from '@/lib/payroll/deduction-changes'
+
 const MONTH_NAMES = [
   'January','February','March','April','May','June',
   'July','August','September','October','November','December',
@@ -167,15 +169,13 @@ export function buildPayslipHtml(
 
   if (payslip.is_manually_adjusted) {
     if (payslip.original_deductions) {
-      const origDed = payslip.original_deductions
-      const currDed = payslip.deductions as Record<string, number>
-      for (const [key, origVal] of Object.entries(origDed)) {
-        if (INVALID_DEDUCTION_KEYS.has(key.toLowerCase())) continue
-        const origAmt = Math.round(origVal ?? 0)
-        const currAmt = Math.round(currDed[key] ?? 0)
-        if (origAmt > currAmt && origAmt > 0) {
-          concessionEntries.push([key, origAmt - currAmt])
-        }
+      const changes = deductionChanges(
+        payslip.original_deductions,
+        payslip.deductions as Record<string, number>,
+      )
+      for (const c of changes) {
+        if (INVALID_DEDUCTION_KEYS.has(c.label.toLowerCase())) continue
+        if (c.before > c.after) concessionEntries.push([c.label, c.before - c.after])
       }
     }
     if (payslip.original_earnings) {

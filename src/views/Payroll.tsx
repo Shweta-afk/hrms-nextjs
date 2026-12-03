@@ -1,6 +1,7 @@
 'use client'
 
 import { buildPayslipHtml } from "@/lib/payslip-html";
+import { deductionChanges } from "@/lib/payroll/deduction-changes";
 import { useState, useEffect } from "react";
 import AppLayout from "@/components/AppLayout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -982,12 +983,7 @@ const Payroll = () => {
 
                                 {/* Manual adjustment diff */}
                                 {p.is_manually_adjusted && p.original_net_salary !== null && (() => {
-                                  const origDed  = p.original_deductions ?? {}
-                                  const currDed  = p.deductions
-                                  const dedKeys  = Array.from(new Set([...Object.keys(origDed), ...Object.keys(currDed)]))
-                                  const dedChanges = dedKeys
-                                    .map(k => ({ label: k, before: Math.round(origDed[k] ?? 0), after: Math.round(currDed[k] ?? 0) }))
-                                    .filter(c => c.before !== c.after)
+                                  const dedChanges = deductionChanges(p.original_deductions, p.deductions)
 
                                   const origEarn = p.original_earnings ?? {}
                                   const currEarn = p.earnings
