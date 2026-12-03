@@ -473,6 +473,8 @@ model Payslip {
   original_deductions    Json?
   original_net_salary    Decimal?  @db.Decimal(10, 2)
   adjustment_note        String?
+  // Waivers HR recorded explicitly (late penalty ₹, LOP days/₹, reason, which lines they came off)
+  waivers                Json?
   hr_approved_by         String?
   hr_approved_at         DateTime?
   created_at             DateTime  @default(now())

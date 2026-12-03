@@ -10,6 +10,7 @@ import {
 } from "@/components/ui/dialog"
 import { Plus, Trash2, Loader2, Save, AlertTriangle } from "lucide-react"
 import { toast } from "sonner"
+import { parseWaivers } from "@/lib/payroll/waivers"
 
 /**
  * Per-payslip line-item editor. Lets HR overwrite Basic / HRA / PF / ESI / PT
@@ -34,6 +35,8 @@ interface PayslipShape {
   earnings:   Record<string, number>
   deductions: Record<string, number>
   hr_approved_at?: string | null
+  lop_days?: number | string | null
+  waivers?: unknown
 }
 
 interface Props {
@@ -61,6 +64,10 @@ const EditPayslipModal = ({ payslip, open, onOpenChange, onSaved }: Props) => {
   const [earningRows,   setEarningRows]   = useState<Row[]>([])
   const [deductionRows, setDeductionRows] = useState<Row[]>([])
   const [reason, setReason] = useState('')
+  // Waivers HR grants — taken off Late Penalty / Loss of Pay by the server on save
+  const [lateWaived, setLateWaived] = useState('')
+  const [lopWaivedDays, setLopWaivedDays] = useState('')
+  const [waiverReason, setWaiverReason] = useState('')
   const [saving, setSaving] = useState(false)
 
   // Reset form state every time a new payslip is loaded into the dialog.
@@ -79,6 +86,10 @@ const EditPayslipModal = ({ payslip, open, onOpenChange, onSaved }: Props) => {
         .map(([k, v]) => makeRow(k, v))
     )
     setReason('')
+    const w = parseWaivers(payslip.waivers)
+    setLateWaived(w && w.late_penalty > 0 ? String(w.late_penalty) : '')
+    setLopWaivedDays(w && w.lop_days > 0 ? String(w.lop_days) : '')
+    setWaiverReason(w?.reason ?? '')
   }, [payslip])
 
   // Live totals — recompute on every keystroke so HR sees the new Net
@@ -140,7 +151,14 @@ const EditPayslipModal = ({ payslip, open, onOpenChange, onSaved }: Props) => {
       const res = await fetch(`/api/payroll/payslips/${payslip.id}/edit`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ earnings, deductions, reason: reason.trim() }),
+        body: JSON.stringify({
+          earnings, deductions, reason: reason.trim(),
+          waivers: {
+            late_penalty: Number(lateWaived) || 0,
+            lop_days:     Number(lopWaivedDays) || 0,
+            reason:       waiverReason.trim(),
+          },
+        }),
       })
       const json = await res.json()
       if (!json.success) { toast.error(json.error); return }
@@ -275,6 +293,32 @@ const EditPayslipModal = ({ payslip, open, onOpenChange, onSaved }: Props) => {
                   <span className="text-sm font-semibold tabular-nums text-foreground">{fmt(totals.totalDed)}</span>
                 </div>
               </div>
+            </div>
+
+            {/* ── Waivers — recorded on the payslip as waived ────────────── */}
+            <div className="rounded-lg border border-border p-3 mt-2 space-y-2">
+              <h3 className="text-sm font-semibold text-foreground">Waivers</h3>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                <div className="space-y-1">
+                  <Label className="text-xs">Late penalty waived (₹)</Label>
+                  <Input type="number" min="0" value={lateWaived} placeholder="0"
+                    onChange={e => setLateWaived(e.target.value)} className="h-9 text-right tabular-nums" />
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-xs">LOP waived (days{payslip.lop_days != null ? `, of ${Number(payslip.lop_days)}` : ''})</Label>
+                  <Input type="number" min="0" step="0.5" value={lopWaivedDays} placeholder="0"
+                    onChange={e => setLopWaivedDays(e.target.value)} className="h-9 text-right tabular-nums" />
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-xs">Waiver reason</Label>
+                  <Input value={waiverReason} placeholder="e.g. Late marks excused"
+                    onChange={e => setWaiverReason(e.target.value)} className="h-9" />
+                </div>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Taken off the Late Penalty / Loss of Pay lines when you save, and shown on the payslip as waived.
+                The Net Salary below doesn&apos;t include waiver changes until you save.
+              </p>
             </div>
 
             {/* ── Net Salary — derived, prominent ─────────────────────── */}

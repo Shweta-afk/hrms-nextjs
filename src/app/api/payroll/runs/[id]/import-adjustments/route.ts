@@ -6,6 +6,10 @@ import { codeToStatus, statusToCode } from '@/lib/attendance-codes'
 import { resolveFilePay } from '@/lib/payroll/adjusted-incentive'
 import { computePeriodLop, effectiveJoinDate } from '@/lib/payroll/lop'
 import { isWorkingDay, type OffDayRule } from '@/lib/payroll/shift-schedule'
+import {
+  LATE_LINE, LOP_LINE, applyWaivers, checkWaivers, parseWaivers, readWaiverCell,
+  sameWaivers, waiverRequestOf, withoutWaivers, type WaiverRequest,
+} from '@/lib/payroll/waivers'
 // XLSX loaded lazily inside handler — keeps cold-start lean
 
 export async function POST(
@@ -132,6 +136,11 @@ export async function POST(
     const actualSalIdx  = findHeader(h => /^actual\s*salary/.test(h))
     // Net the system had at export time — tells us whether HR typed a new amount
     const sysNetIdx     = findHeader(h => /^system\s*net/.test(h))
+    // Waiver columns. Older files without them keep the waivers already saved.
+    const lateWaivedIdx   = findHeader(h => /^late\s*penalty\s*waived/.test(h))
+    const lopWaivedIdx    = findHeader(h => /^lop\s*waived/.test(h))
+    const waiverReasonIdx = findHeader(h => /^waiver\s*reason/.test(h))
+    const hasWaiverCols   = lateWaivedIdx !== -1 || lopWaivedIdx !== -1
 
     if (empCodeIdx === -1 || netSalIdx === -1) {
       return NextResponse.json(
@@ -306,8 +315,13 @@ export async function POST(
         noteSkip(i + 1, rawCode, `unrecognised day codes ignored: ${[...new Set(badCodes)].join(', ')} (use P, HD, L, A, WO or Holiday)`)
       }
 
+      // Per-day rate, same as payroll: monthly CTC ÷ calendar days in the period
+      const ctcMonthly = (emp.ctc_annual ? Number(emp.ctc_annual) : 300_000) / 12   // same default as payroll run
+      const rate = calendarDays > 0 ? ctcMonthly / calendarDays : 0
+
       // LOP before/after HR's codes, using the same rules as payroll
       let lopDelta = 0
+      let mergedAtt: Map<string, { date: Date; status: string }> | null = null
       let newDayCounts: { present_days: number; full_days: number; half_days: number; lop_days: number } | null = null
       if (codeChanges.length > 0) {
         const lopFor = (att: { date: Date; status: string }[]) => computePeriodLop({
@@ -318,8 +332,7 @@ export async function POST(
         const merged = new Map(empAtt)
         for (const c of codeChanges) merged.set(c.iso, { date: c.date, status: c.status })
         const after = lopFor([...merged.values()])
-        const ctcMonthly = (emp.ctc_annual ? Number(emp.ctc_annual) : 300_000) / 12   // same default as payroll run
-        const rate = calendarDays > 0 ? ctcMonthly / calendarDays : 0
+        mergedAtt = merged
         lopDelta = Math.round(rate * after.lopDays) - Math.round(rate * before.lopDays)
         newDayCounts = {
           present_days: after.effectivePresentDays,
@@ -327,7 +340,41 @@ export async function POST(
           half_days: after.halfDays,
           lop_days: after.lopDays,
         }
+      }
 
+      // ── Waivers HR typed in the file — checked before anything is saved ──
+      const savedWaivers = parseWaivers(payslip.waivers)
+      let waiverReq: WaiverRequest | null = null
+      if (hasWaiverCols) {
+        waiverReq = {
+          latePenalty: lateWaivedIdx !== -1 ? readWaiverCell(row[lateWaivedIdx]) : 0,
+          lopDays:     lopWaivedIdx  !== -1 ? readWaiverCell(row[lopWaivedIdx])  : 0,
+          reason:      waiverReasonIdx !== -1 ? String(row[waiverReasonIdx] ?? '').trim() : null,
+        }
+        const curDed = payslip.deductions as Record<string, number>
+        // What the system charged, before any HR change
+        const sysDed = (payslip.is_manually_adjusted ? payslip.original_deductions : curDed) as Record<string, number> | null
+        const problem = checkWaivers(waiverReq, {
+          latePenaltyCharged: Math.max(
+            Number(sysDed?.[LATE_LINE] ?? 0),
+            Number(withoutWaivers(curDed, savedWaivers)[LATE_LINE] ?? 0),
+          ),
+          lopDays: newDayCounts
+            ? newDayCounts.lop_days
+            : payslip.lop_days != null ? Number(payslip.lop_days) : null,
+        })
+        if (problem) {
+          unchanged++
+          noteSkip(i + 1, rawCode, `nothing changed for this employee: ${problem}`)
+          continue
+        }
+      }
+      // Waivers this payslip should carry: the file's, else the ones already saved
+      const effWaivers = waiverReq ?? (savedWaivers ? waiverRequestOf(savedWaivers) : null)
+      const waiversChanged = waiverReq !== null && !sameWaivers(waiverReq, savedWaivers)
+
+      if (mergedAtt) {
+        const merged = mergedAtt
         await prisma.$transaction(codeChanges.map(c => {
           const keepsLate = c.status === 'present'
           return prisma.attendanceRecord.upsert({
@@ -399,6 +446,15 @@ export async function POST(
         if (dedHeaders[j]) newDeductions[dedHeaders[j]] = val
       }
 
+      // Waivers. The file's Net Salary is before waivers (see the export), so
+      // the LOP built from it still holds them and they come off here once.
+      let appliedC: ReturnType<typeof applyWaivers> | null = null
+      if (effWaivers) {
+        appliedC = applyWaivers(newDeductions, effWaivers, rate)
+        for (const k of Object.keys(newDeductions)) delete newDeductions[k]
+        Object.assign(newDeductions, appliedC.deductions)
+      }
+
       // Bridge the gap between HR's "To be Credited" net and what the
       // computed earnings - deductions produce. This is always non-zero when
       // HR gives a concession by writing a higher net in the spreadsheet
@@ -429,17 +485,20 @@ export async function POST(
 
       // ── 2. Amount not edited, but HR changed day codes → re-price LOP ──
       // (If HR also typed a new amount, that amount is final and wins below.)
-      if (!amountEdited && codeChanges.length > 0) {
-        if (lopDelta === 0) {
+      if (!amountEdited && (codeChanges.length > 0 || waiversChanged)) {
+        if (lopDelta === 0 && !waiversChanged) {
           // e.g. A → L: attendance corrected, pay is the same
           unchanged++
           noteSkip(i + 1, rawCode, `${codeChanges.length} day code${codeChanges.length === 1 ? '' : 's'} updated in attendance; pay unchanged`)
           continue
         }
-        const curDeductions = { ...(payslip.deductions as Record<string, number>) }
-        const lopLine = Math.max(0, (curDeductions['Loss of Pay'] || 0) + lopDelta)
-        if (lopLine > 0) curDeductions['Loss of Pay'] = lopLine
-        else delete curDeductions['Loss of Pay']
+        // Put earlier waivers back, re-price LOP, then take the waivers off again
+        const restored = withoutWaivers(payslip.deductions as Record<string, number>, savedWaivers)
+        const lopLine = Math.max(0, (restored[LOP_LINE] || 0) + lopDelta)
+        if (lopLine > 0) restored[LOP_LINE] = lopLine
+        else delete restored[LOP_LINE]
+        const applied = effWaivers ? applyWaivers(restored, effWaivers, rate) : null
+        const curDeductions = applied ? applied.deductions : restored
         const curGross   = sum(payslip.earnings as Record<string, number>)
         const curTotDed  = sum(curDeductions)
         const codesNet   = Math.max(0, curGross - curTotDed)
@@ -449,7 +508,7 @@ export async function POST(
           name: `${emp.first_name} ${emp.last_name}`,
           original_net: oldNetSalary,
           adjusted_net: codesNet,
-          days_changed: codeChanges.length,
+          ...(codeChanges.length > 0 ? { days_changed: codeChanges.length } : {}),
         })
         await prisma.payslip.update({
           where: { id: payslip.id },
@@ -458,18 +517,21 @@ export async function POST(
             total_deductions: curTotDed,
             net_salary:       codesNet,
             ...(newDayCounts ?? {}),
+            ...(applied ? { waivers: applied.waivers as unknown as Prisma.InputJsonValue } : {}),
             is_manually_adjusted: true,
             original_earnings:    (payslip.is_manually_adjusted ? payslip.original_earnings   : payslip.earnings)   ?? Prisma.DbNull,
             original_deductions:  (payslip.is_manually_adjusted ? payslip.original_deductions : payslip.deductions) ?? Prisma.DbNull,
             original_net_salary:  payslip.is_manually_adjusted ? payslip.original_net_salary : payslip.net_salary,
-            adjustment_note:      adjNote || `Attendance adjusted by HR (${codeChanges.length} day${codeChanges.length === 1 ? '' : 's'})`,
+            adjustment_note:      adjNote || (codeChanges.length > 0
+              ? `Attendance adjusted by HR (${codeChanges.length} day${codeChanges.length === 1 ? '' : 's'})`
+              : payslip.adjustment_note ?? 'Waiver recorded by HR'),
           },
         })
         adjusted++
         continue
       }
 
-      if (!amountEdited || newNetSalary === oldNetSalary) {
+      if (!amountEdited || (newNetSalary === oldNetSalary && !waiversChanged)) {
         unchanged++
         noteSkip(i + 1, rawCode, `net unchanged (₹${oldNetSalary}). If you edited the file, make sure the "To be Credited" or "Net Salary" column reflects the new amount — open in Excel to let the formula re-evaluate, or type the new value directly.`)
         continue
@@ -503,6 +565,7 @@ export async function POST(
           original_deductions:  origDeductions ?? Prisma.DbNull,
           original_net_salary:  origNet,
           ...(newDayCounts ?? {}),
+          ...(appliedC ? { waivers: appliedC.waivers as unknown as Prisma.InputJsonValue } : {}),
           adjustment_note:      adjNote || null,
         },
       })

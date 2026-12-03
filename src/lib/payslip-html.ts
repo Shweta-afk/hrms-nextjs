@@ -1,4 +1,7 @@
-import { deductionChanges } from '@/lib/payroll/deduction-changes'
+import { deductionRelief, parseWaivers } from '@/lib/payroll/waivers'
+
+const escapeHtml = (v: string) =>
+  v.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!))
 
 const MONTH_NAMES = [
   'January','February','March','April','May','June',
@@ -74,6 +77,8 @@ export interface PayslipData {
   is_manually_adjusted?: boolean
   original_earnings?: Record<string, number> | null
   original_deductions?: Record<string, number> | null
+  /** Waivers HR recorded (late penalty / LOP); see src/lib/payroll/waivers.ts */
+  waivers?: unknown
   employee: {
     emp_code: string
     first_name: string
@@ -162,21 +167,20 @@ export function buildPayslipHtml(
   }).join('')
 
   // Compute what HR changed vs what payroll originally calculated:
-  //   concessions  = deductions reduced/waived  (e.g. LOP ₹3,000 → ₹0)
+  //   concessions  = deductions waived by HR, or reduced (e.g. attendance corrected)
   //   additions    = earnings added/increased    (e.g. Previous Salary ₹0 → ₹460); incentives excluded
-  const concessionEntries: [string, number][] = []
+  const concessionEntries: [string, number, 'waived' | 'reduced'][] = []
   const additionEntries:   [string, number][] = []
 
   if (payslip.is_manually_adjusted) {
-    if (payslip.original_deductions) {
-      const changes = deductionChanges(
-        payslip.original_deductions,
-        payslip.deductions as Record<string, number>,
-      )
-      for (const c of changes) {
-        if (INVALID_DEDUCTION_KEYS.has(c.label.toLowerCase())) continue
-        if (c.before > c.after) concessionEntries.push([c.label, c.before - c.after])
-      }
+    const relief = deductionRelief(
+      payslip.original_deductions,
+      payslip.deductions as Record<string, number>,
+      payslip.waivers,
+    )
+    for (const r of relief) {
+      if (INVALID_DEDUCTION_KEYS.has(r.label.toLowerCase())) continue
+      concessionEntries.push([r.label, r.amount, r.kind])
     }
     if (payslip.original_earnings) {
       const origEarn = payslip.original_earnings
@@ -194,6 +198,7 @@ export function buildPayslipHtml(
   }
 
   const totalConcession = concessionEntries.reduce((s, [,v]) => s + v, 0)
+  const waiverReason    = concessionEntries.some(([,, k]) => k === 'waived') ? parseWaivers(payslip.waivers)?.reason : null
   const totalAdditions  = additionEntries.reduce((s, [,v]) => s + v, 0)
   const totalGranted    = totalConcession + totalAdditions
 
@@ -213,11 +218,15 @@ export function buildPayslipHtml(
           Deductions Waived / Reduced
         </td>
       </tr>
-      ${concessionEntries.map(([label, amount]) => `
+      ${concessionEntries.map(([label, amount, kind]) => `
         <tr>
           <td style="padding:5px 8px;font-size:11px;border-bottom:1px solid #d1fae5;padding-left:16px">${label}</td>
-          <td style="padding:5px 8px;font-size:11px;text-align:right;color:#15803d;font-weight:bold;border-bottom:1px solid #d1fae5">−${fmt(amount)} waived</td>
-        </tr>`) .join('')}` : ''}
+          <td style="padding:5px 8px;font-size:11px;text-align:right;color:#15803d;font-weight:bold;border-bottom:1px solid #d1fae5">−${fmt(amount)} ${kind}</td>
+        </tr>`) .join('')}
+      ${waiverReason ? `
+        <tr>
+          <td colspan="2" style="padding:4px 8px 6px 16px;font-size:10px;color:#166534;border-bottom:1px solid #d1fae5">Reason: ${escapeHtml(waiverReason)}</td>
+        </tr>` : ''}` : ''}
       ${additionEntries.length > 0 ? `
       <tr>
         <td colspan="2" style="padding:4px 8px;font-size:10px;font-weight:bold;color:#15803d;background:#f0fdf4;border-bottom:1px solid #bbf7d0">

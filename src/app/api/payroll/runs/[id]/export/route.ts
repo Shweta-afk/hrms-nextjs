@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireAdmin } from '@/lib/auth'
+import { parseWaivers, withoutWaivers } from '@/lib/payroll/waivers'
 import { prisma } from '@/lib/prisma'
 import { safeDecrypt } from '@/lib/encryption'
 import { ATTENDANCE_CODE } from '@/lib/attendance-codes'
@@ -155,7 +156,11 @@ export async function GET(
     C.DEDUCTIONS     = C.NET_SALARY + 1
     C.SAL_ADVANCE    = C.DEDUCTIONS + 1
     C.PREV_SAL       = C.SAL_ADVANCE + 1
-    C.TO_CREDIT      = C.PREV_SAL + 1
+    // Waivers HR grants — read on upload and saved on the payslip
+    C.LATE_WAIVED    = C.PREV_SAL + 1
+    C.LOP_WAIVED     = C.LATE_WAIVED + 1
+    C.WAIVER_REASON  = C.LOP_WAIVED + 1
+    C.TO_CREDIT      = C.WAIVER_REASON + 1
     C.TOT_DEDUCTION  = C.TO_CREDIT + 1
     C.ADJUSTMENT     = C.TOT_DEDUCTION + 1
     C.BENE_NAME      = C.ADJUSTMENT + 1
@@ -201,6 +206,7 @@ export async function GET(
       'Actual Salary', 'Per Day', 'Total Salary',
       'Actual Half Day', 'Half Day for Late Mark', 'Late Mark', 'Net Salary',
       'Deductions if any', 'Salary Advance', 'Previous Salary add',
+      'Late Penalty Waived (₹)', 'LOP Waived (days)', 'Waiver Reason',
       'To be Credited', 'Total Deduction', 'Adjustment',
       'Beneficiary Name', 'Account No.', 'IFSC Code', 'Final Remark', 'Remark Details',
       'System Net (do not edit)',
@@ -282,10 +288,10 @@ export async function GET(
       const circleCount = latePenaltyEnabled && lateMarksPerHalfDay > 0
         ? Math.floor(lateCount / lateMarksPerHalfDay)
         : 0
-      // The amount actually deducted on the payslip, so the file matches it
-      const latePenaltyAmount = Math.round(
-        Number((ps.deductions as Record<string, number> | null)?.['Late Penalty'] ?? 0)
-      )
+      // The amount payroll deducted, before any waiver (waivers have their own columns)
+      const latePenaltyAmount = Math.round(Number(
+        withoutWaivers((ps.deductions ?? {}) as Record<string, number>, parseWaivers(ps.waivers))['Late Penalty'] ?? 0
+      ))
 
       // Column letters for formulas
       const Rn = row
@@ -346,7 +352,11 @@ export async function GET(
       // Writing the actual net as a value means: what HR sees in the file
       // matches what's actually on the payslip, and re-uploading without
       // edits is a true no-op.
-      setNum(C.NET_SALARY, row, Math.round(Number(ps.net_salary)))
+      // Before HR's waivers (they are listed in their own columns), so the
+      // upload can rebuild the deductions without taking a waiver off twice.
+      const savedWaivers = parseWaivers(ps.waivers)
+      const waivedOff = Object.values(savedWaivers?.taken_from ?? {}).reduce((a, b) => a + b, 0)
+      setNum(C.NET_SALARY, row, Math.round(Number(ps.net_salary)) - waivedOff)
 
       // Manual columns (HR fills these in if applying ad-hoc deductions
       // or advances on top of payroll-calculated values).
@@ -354,10 +364,17 @@ export async function GET(
       setNum(C.SAL_ADVANCE, row, 0)
       setNum(C.PREV_SAL,    row, 0)
 
+      // Waivers already on the payslip, so re-uploading keeps them. HR types
+      // a waiver here instead of changing To be Credited; the upload takes
+      // it off Late Penalty / Loss of Pay and raises the pay itself.
+      setNum(C.LATE_WAIVED, row, savedWaivers?.late_penalty ?? 0)
+      setNum(C.LOP_WAIVED,  row, savedWaivers?.lop_days ?? 0)
+      setStr(C.WAIVER_REASON, row, savedWaivers?.reason ?? '')
+
       // To be Credited: same logic — write the actual net as a value, not
       // a formula. With Deductions/Salary Advance/Previous Sal at 0 by
-      // default, To be Credited == Net Salary. HR overrides this directly
-      // when they want to pay a different amount.
+      // default, To be Credited == Net Salary minus any waivers. HR types a
+      // waiver in its own column, or overrides this to pay a different amount.
       setNum(C.TO_CREDIT, row, Math.round(Number(ps.net_salary)))
       // Total Deduction = Deductions + Salary Advance (manual columns,
       // formula is harmless because both feeders default to 0).
@@ -407,6 +424,9 @@ export async function GET(
       { wch: 16 },  // Deductions if any
       { wch: 14 },  // Salary Advance
       { wch: 18 },  // Previous Salary add
+      { wch: 22 },  // Late Penalty Waived (₹)
+      { wch: 17 },  // LOP Waived (days)
+      { wch: 24 },  // Waiver Reason
       { wch: 16 },  // To be Credited
       { wch: 15 },  // Total Deduction
       { wch: 14 },  // Adjustment

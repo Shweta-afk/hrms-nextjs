@@ -54,6 +54,7 @@ export async function GET(req: NextRequest) {
         is_manually_adjusted: true,
         original_earnings: true,
         original_deductions: true,
+        waivers: true,
         payroll_run_id: true,
         payroll_run: { select: { period_from: true, period_to: true } },
         employee: {

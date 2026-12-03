@@ -2,6 +2,10 @@ import { NextRequest, NextResponse } from 'next/server'
 import { requireAdmin } from '@/lib/auth'
 import { prisma } from '@/lib/prisma'
 import { Prisma } from '@prisma/client'
+import {
+  LATE_LINE, applyWaivers, checkWaivers, parseWaivers, withoutWaivers,
+  type PayslipWaivers, type WaiverRequest,
+} from '@/lib/payroll/waivers'
 
 /**
  * PATCH /api/payroll/payslips/[id]/edit
@@ -20,7 +24,12 @@ import { Prisma } from '@prisma/client'
  *     earnings:   { [label: string]: number },
  *     deductions: { [label: string]: number },
  *     reason:     string  // required, ≥10 chars — stored on adjustment_note
+ *     waivers?:   { late_penalty: number, lop_days: number, reason?: string }
  *   }
+ *
+ * Waivers: the deductions sent are what HR sees (earlier waivers already
+ * taken off). Those are put back, then the waivers sent are taken off the
+ * Late Penalty / Loss of Pay lines and saved on the payslip.
  *
  * Behaviour:
  *   - Refuses payslips already HR-approved. HR must unapprove first.
@@ -51,6 +60,7 @@ export async function PATCH(
       earnings?:   Record<string, number>
       deductions?: Record<string, number>
       reason?:     string
+      waivers?:    { late_penalty?: number; lop_days?: number; reason?: string }
     }
 
     const reason = (body.reason ?? '').trim()
@@ -75,6 +85,10 @@ export async function PATCH(
 
     const payslip = await prisma.payslip.findFirst({
       where: { id, org_id: session.user.org_id },
+      include: {
+        employee:    { select: { ctc_annual: true } },
+        payroll_run: { select: { month: true, year: true, period_from: true, period_to: true } },
+      },
     })
     if (!payslip) {
       return NextResponse.json({ success: false, error: 'Payslip not found' }, { status: 404 })
@@ -107,7 +121,41 @@ export async function PATCH(
     }
 
     const newEarnings   = normalize(body.earnings)
-    const newDeductions = normalize(body.deductions)
+    let newDeductions   = normalize(body.deductions)
+
+    // ── Waivers (omitted by older clients → left exactly as saved) ──
+    let newWaivers: PayslipWaivers | null | undefined
+    if (body.waivers && typeof body.waivers === 'object') {
+      const saved = parseWaivers(payslip.waivers)
+      const req: WaiverRequest = {
+        latePenalty: Number(body.waivers.late_penalty ?? 0),
+        lopDays:     Number(body.waivers.lop_days ?? 0),
+        reason:      String(body.waivers.reason ?? '').trim() || saved?.reason || reason,
+      }
+      const restored = withoutWaivers(newDeductions, saved)
+      // What the system charged, before any HR change
+      const sysDed = (payslip.is_manually_adjusted ? payslip.original_deductions : payslip.deductions) as Record<string, number> | null
+      const problem = checkWaivers(req, {
+        latePenaltyCharged: Math.max(Number(sysDed?.[LATE_LINE] ?? 0), Number(restored[LATE_LINE] ?? 0)),
+        lopDays: payslip.lop_days != null ? Number(payslip.lop_days) : null,
+      })
+      if (problem) {
+        return NextResponse.json({ success: false, error: problem }, { status: 400 })
+      }
+      if (saved || req.latePenalty > 0 || req.lopDays > 0) {
+        // Per-day rate, same as payroll: monthly CTC ÷ calendar days in the period
+        const run = payslip.payroll_run
+        const DAY = 86_400_000
+        const utcDay = (d: Date) => Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())
+        const periodDays = run.period_from && run.period_to
+          ? Math.round((utcDay(new Date(run.period_to)) - utcDay(new Date(run.period_from))) / DAY) + 1
+          : new Date(Date.UTC(run.year, run.month, 0)).getUTCDate()
+        const ctcMonthly = (payslip.employee.ctc_annual ? Number(payslip.employee.ctc_annual) : 300_000) / 12
+        const applied = applyWaivers(restored, req, periodDays > 0 ? ctcMonthly / periodDays : 0)
+        newDeductions = applied.deductions
+        newWaivers = applied.waivers
+      }
+    }
 
     const sum = (obj: Record<string, number>) =>
       Object.values(obj).reduce((a, b) => a + b, 0)
@@ -139,6 +187,7 @@ export async function PATCH(
         original_earnings:    (origEarnings   ?? Prisma.DbNull) as Prisma.InputJsonValue | typeof Prisma.DbNull,
         original_deductions:  (origDeductions ?? Prisma.DbNull) as Prisma.InputJsonValue | typeof Prisma.DbNull,
         original_net_salary:  origNet,
+        ...(newWaivers ? { waivers: newWaivers as unknown as Prisma.InputJsonValue } : {}),
         adjustment_note:      reason,
       },
     })

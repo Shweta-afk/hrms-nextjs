@@ -2,6 +2,7 @@
 
 import { buildPayslipHtml } from "@/lib/payslip-html";
 import { deductionChanges } from "@/lib/payroll/deduction-changes";
+import { deductionRelief, parseWaivers } from "@/lib/payroll/waivers";
 import { useState, useEffect } from "react";
 import AppLayout from "@/components/AppLayout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -50,6 +51,7 @@ interface Payslip {
   original_deductions: Record<string, number> | null;
   original_net_salary: number | null;
   adjustment_note: string | null;
+  waivers?: unknown;
   employee: {
     first_name: string;
     last_name: string;
@@ -400,6 +402,7 @@ const Payroll = () => {
         is_manually_adjusted: payslip.is_manually_adjusted ?? false,
         original_earnings:    payslip.original_earnings    as Record<string, number> | null ?? null,
         original_deductions:  payslip.original_deductions  as Record<string, number> | null ?? null,
+        waivers:              payslip.waivers,
       },
       orgInfo,
       { isDraft: !isApproved }
@@ -992,7 +995,13 @@ const Payroll = () => {
                                     .map(k => ({ label: k, before: Math.round(origEarn[k] ?? 0), after: Math.round(currEarn[k] ?? 0) }))
                                     .filter(c => c.before !== c.after)
 
-                                  const hasChanges = dedChanges.length > 0 || earnChanges.length > 0
+                                  // Waivers HR recorded explicitly (other drops are corrections, not waivers)
+                                  const recorded = parseWaivers(p.waivers)
+                                  const waived = recorded
+                                    ? deductionRelief(p.original_deductions, p.deductions, p.waivers).filter(r => r.kind === 'waived')
+                                    : []
+
+                                  const hasChanges = dedChanges.length > 0 || earnChanges.length > 0 || waived.length > 0
                                   return (
                                     <div className="mt-3 rounded-lg border border-kpi-amber/40 bg-kpi-amber/5 p-3 space-y-2">
                                       <p className="text-xs font-semibold text-kpi-amber flex items-center gap-1.5">
@@ -1039,10 +1048,22 @@ const Payroll = () => {
                                                   <span>→</span>
                                                   <span className={`tabular-nums font-medium ${c.after < c.before ? 'text-kpi-green' : 'text-destructive'}`}>{fmt(c.after)}</span>
                                                   <span className={c.after < c.before ? 'text-kpi-green' : 'text-destructive'}>
-                                                    ({c.after < c.before ? `−${fmt(c.before - c.after)} waived` : `+${fmt(c.after - c.before)} added`})
+                                                    ({c.after < c.before ? `−${fmt(c.before - c.after)} ${recorded ? 'reduced' : 'waived'}` : `+${fmt(c.after - c.before)} added`})
                                                   </span>
                                                 </div>
                                               ))}
+                                            </div>
+                                          )}
+                                          {waived.length > 0 && (
+                                            <div className="space-y-1">
+                                              <p className="text-xs font-semibold text-foreground">Waived by HR:</p>
+                                              {waived.map(r => (
+                                                <div key={r.label} className="flex items-center gap-2 text-xs text-muted-foreground">
+                                                  <span className="font-medium text-foreground w-36 shrink-0">{r.label}</span>
+                                                  <span className="tabular-nums font-medium text-kpi-green">−{fmt(r.amount)} waived</span>
+                                                </div>
+                                              ))}
+                                              {recorded?.reason && <p className="text-xs text-muted-foreground">Reason: {recorded.reason}</p>}
                                             </div>
                                           )}
                                         </div>

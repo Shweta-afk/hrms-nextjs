@@ -37,6 +37,7 @@ interface Payslip {
   is_manually_adjusted: boolean;
   original_earnings: Record<string, number> | null;
   original_deductions: Record<string, number> | null;
+  waivers?: unknown;
 }
 
 interface OrgInfo {
