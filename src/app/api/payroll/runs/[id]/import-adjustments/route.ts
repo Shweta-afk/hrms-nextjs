@@ -3,6 +3,7 @@ import { requireAdmin } from '@/lib/auth'
 import { prisma } from '@/lib/prisma'
 import { Prisma } from '@prisma/client'
 import { codeToStatus, statusToCode } from '@/lib/attendance-codes'
+import { resolveFilePay } from '@/lib/payroll/adjusted-incentive'
 import { computePeriodLop, effectiveJoinDate } from '@/lib/payroll/lop'
 import { isWorkingDay, type OffDayRule } from '@/lib/payroll/shift-schedule'
 // XLSX loaded lazily inside handler — keeps cold-start lean
@@ -348,40 +349,37 @@ export async function POST(
       const prevSal      = prevSalIdx   !== -1 ? Math.round(Number(row[prevSalIdx])   || 0) : 0
 
       // Final net to pay = To be Credited if present, else Net Salary
-      const newNetSalary = Math.round(toCredited || netSalary || Number(row[netSalIdx]) || 0)
+      const fileNet = Math.round(toCredited || netSalary || Number(row[netSalIdx]) || 0)
+      // HR's file excludes incentives, so they are paid on top of its amount
+      const filePay = resolveFilePay({
+        earnings: payslip.earnings as Record<string, number>,
+        originalEarnings: payslip.original_earnings as Record<string, number> | null,
+        actualSalary,
+        fileNet,
+      })
+      const newNetSalary = filePay.targetNet
       const oldNetSalary = Math.round(Number(payslip.net_salary))
 
       const sum = (obj: Record<string, number>) =>
         Math.round(Object.values(obj).reduce((a, b) => a + b, 0))
 
-      // Build earnings: use Actual Salary from file as the gross if provided,
-      // otherwise keep the payslip's existing earnings. Basic/HRA/Special
-      // Allowance are derived from CTC by the payroll engine and must stay
-      // exactly as calculated — any gap between the file's Actual Salary and
-      // the payslip's existing gross (e.g. HR typing in an incentive, or a
-      // one-off correction) becomes its own named line item instead of
-      // proportionally rescaling every component. Previously this scaled
-      // Basic/HRA along with gross, so adding an incentive silently inflated
-      // HRA too.
-      const existingGross = sum(payslip.earnings as Record<string, number>)
-      const fileGross     = actualSalary > 0 ? actualSalary : existingGross
-      const newEarnings: Record<string, number> = { ...(payslip.earnings as Record<string, number>) }
-      const grossDiff = fileGross - existingGross
-      if (grossDiff > 0) newEarnings['Incentive'] = (newEarnings['Incentive'] || 0) + grossDiff
+      // Build earnings: Basic/HRA/Special Allowance and incentives stay exactly
+      // as they are on the payslip. If the file's salary (like for like, without
+      // incentive) differs from the system's, the gap is its own named line.
+      const newEarnings: Record<string, number> = { ...filePay.baseEarnings }
+      const grossDiff = filePay.salaryDiff
+      if (grossDiff > 0) newEarnings['Salary Adjustment'] = grossDiff
 
       // Previous Salary addition
       if (prevSal > 0) newEarnings['Previous Salary'] = prevSal
-      else delete newEarnings['Previous Salary']
 
       // Build deductions from what the file explicitly specifies:
       //   Loss of Pay  = Actual Salary − Net Salary (attendance-driven LOP)
       //   Deduction    = "Deductions if any" column (one-off HR deduction)
       //   Salary Advance = self-explanatory
       const newDeductions: Record<string, number> = {}
-      // Mirror of the positive-grossDiff case above: if the file's Actual
-      // Salary is lower than the payslip's existing gross, record the gap as
-      // its own deduction line rather than shrinking Basic/HRA proportionally.
-      if (grossDiff < 0) newDeductions['Salary Adjustment'] = (newDeductions['Salary Adjustment'] || 0) - grossDiff
+      // Mirror of the raise above: a lower salary in the file is its own line
+      if (grossDiff < 0) newDeductions['Salary Adjustment'] = -grossDiff
       const lop = actualSalary > 0 && netSalary > 0 ? Math.max(0, actualSalary - netSalary) : 0
       if (lop > 0)      newDeductions['Loss of Pay']    = lop
       if (dedIfAny > 0) newDeductions['Deduction']      = dedIfAny
@@ -426,7 +424,7 @@ export async function POST(
       // current payslip net.
       const sysNetCell = sysNetIdx !== -1 ? row[sysNetIdx] : ''
       const amountEdited = sysNetCell !== '' && sysNetCell != null
-        ? newNetSalary !== Math.round(Number(sysNetCell) || 0)
+        ? fileNet !== Math.round(Number(sysNetCell) || 0)
         : newNetSalary !== oldNetSalary
 
       // ── 2. Amount not edited, but HR changed day codes → re-price LOP ──
