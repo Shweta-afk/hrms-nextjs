@@ -1,8 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { auth } from '@/app/api/auth/[...nextauth]/route'
 import { prisma } from '@/lib/prisma'
+import { visibleSettings } from '@/lib/org-settings'
 import { z } from 'zod'
 
+// Unknown keys are stripped by zod, so access-control keys such as payroll_access
+// can never reach the merge below. Do not make this schema passthrough/loose.
 const OrgSettingsSchema = z.object({
   industry: z.string().optional(),
   company_size: z.string().optional(),
@@ -21,7 +24,10 @@ export async function GET() {
   const org = await prisma.organisation.findUnique({ where: { id: session.user.org_id } })
   if (!org) return NextResponse.json({ success: false, error: 'Not found' }, { status: 404 })
 
-  return NextResponse.json({ success: true, data: { settings: org.settings, name: org.name, plan: org.plan } })
+  return NextResponse.json({
+    success: true,
+    data: { settings: visibleSettings(org.settings, session.user.role), name: org.name, plan: org.plan },
+  })
 }
 
 export async function PATCH(req: NextRequest) {
@@ -45,7 +51,7 @@ export async function PATCH(req: NextRequest) {
       data: { settings: newSettings },
     })
 
-    return NextResponse.json({ success: true, data: { settings: newSettings } })
+    return NextResponse.json({ success: true, data: { settings: visibleSettings(newSettings, session.user.role) } })
   } catch (error) {
     if (error instanceof z.ZodError) {
       return NextResponse.json({ success: false, error: error.issues }, { status: 400 })
