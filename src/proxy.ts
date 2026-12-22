@@ -49,7 +49,9 @@ export default async function proxy(req: NextRequest) {
     if (pathname.startsWith('/api/')) {
       return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 })
     }
-    return NextResponse.redirect(new URL('/login', req.url))
+    // The assistant is shared as a link, so bring people back to it after they sign in.
+    const login = pathname === '/assistant' ? '/login?redirect=/assistant' : '/login'
+    return NextResponse.redirect(new URL(login, req.url))
   }
 
   // Role-based page guards (page routes only)

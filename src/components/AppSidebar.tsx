@@ -19,6 +19,7 @@ import {
   Inbox,
   MapPin,
   Map,
+  MessageCircleQuestion,
 } from 'lucide-react'
 import { NavLink } from '@/components/NavLink'
 import { signOut, useSession } from 'next-auth/react'
@@ -28,6 +29,7 @@ import { cn } from '@/lib/utils'
 const topNavItems = [
   { title: 'Dashboard', icon: LayoutDashboard, path: '/dashboard', end: true },
   { title: 'Employees',   icon: Users,          path: '/employees' },
+  { title: 'Assistant',   icon: MessageCircleQuestion, path: '/assistant' },
 ]
 
 const bottomNavItems = [

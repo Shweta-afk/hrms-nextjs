@@ -1,4 +1,4 @@
-import { PrismaClient } from '@prisma/client'
+import { Prisma, PrismaClient } from '@prisma/client'
 import { AsyncLocalStorage } from 'node:async_hooks'
 
 /**
@@ -38,14 +38,14 @@ const globalForPrisma = globalThis as unknown as {
   prisma: PrismaClient | undefined
 }
 
-function createClient(): PrismaClient {
-  const base =
-    globalForPrisma.basePrisma ??
-    new PrismaClient({
-      log: process.env.NODE_ENV === 'development' ? ['error', 'warn'] : ['error'],
-    })
-  if (process.env.NODE_ENV !== 'production') globalForPrisma.basePrisma = base
+const base =
+  globalForPrisma.basePrisma ??
+  new PrismaClient({
+    log: process.env.NODE_ENV === 'development' ? ['error', 'warn'] : ['error'],
+  })
+if (process.env.NODE_ENV !== 'production') globalForPrisma.basePrisma = base
 
+function createClient(): PrismaClient {
   if (!RLS_ENFORCED) return base
 
   const extended = base.$extends({
@@ -79,3 +79,24 @@ function createClient(): PrismaClient {
 export const prisma = globalForPrisma.prisma ?? createClient()
 
 if (process.env.NODE_ENV !== 'production') globalForPrisma.prisma = prisma
+
+/**
+ * Run queries for one org in a transaction Postgres itself marks READ ONLY, so
+ * nothing inside can write even by mistake. Used by the team assistant.
+ * Goes through `base`, not the RLS-extended client: that one opens a second
+ * transaction per query, which would escape this one (and deadlock on
+ * connection_limit=1). The org GUC is set here instead.
+ */
+export function readOnlyForOrg<T>(
+  orgId: string,
+  fn: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  return base.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`SET TRANSACTION READ ONLY`
+      await tx.$queryRaw`SELECT set_config('app.current_org_id', ${orgId}, true)`
+      return fn(tx)
+    },
+    { maxWait: 10_000, timeout: 20_000 },
+  )
+}
