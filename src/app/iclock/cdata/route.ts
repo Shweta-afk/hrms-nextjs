@@ -1,15 +1,20 @@
 import { NextRequest } from 'next/server'
 import { prisma } from '@/lib/prisma'
-import { processPunchesBulk, PunchInput } from '@/lib/punch-processor'
+import { processPunchesBulk, type PunchInput } from '@/lib/punch-processor'
 
 /**
  * ZKTeco / ESSL / AiFace ADMS attendance push endpoint.
  *
  * Devices POST to: /iclock/cdata?SN=SERIAL&table=ATTLOG&Stamp=...
- * Body (application/x-www-form-urlencoded): data=EMP\tDATETIME\tSTATUS\tVERIFY\r\n...
+ * Body: EMP\tDATETIME\tSTATUS\tVERIFY\r\n... either raw (what devices send) or
+ * form-encoded as data=... (what ZK Bridge sends).
+ * Also served at /iclock/cdata.aspx (rewrite in next.config.ts) for ESSL firmware.
  *
  * IMPORTANT: SN and table come from QUERY PARAMS, not the body.
  * Device is identified by serial_no — set it in Settings → Biometric Devices.
+ *
+ * A 200 tells the device its punches are safe and it may forget them, so any
+ * failure to save must return 503 instead: the device then sends them again.
  */
 
 /** Convert device local time string → UTC Date using device's configured timezone */
@@ -56,14 +61,15 @@ export async function POST(req: NextRequest) {
     const table = req.nextUrl.searchParams.get('table') ?? ''
 
     // Parse body for the actual punch data
-    const text = await req.text().catch(() => '')
+    const text = await req.text()
     const body = new URLSearchParams(text)
-    const data = body.get('data') ?? ''
+    const data = body.get('data') ?? text
 
     if (!sn) return new Response('OK: 0', { status: 200, headers: { 'Content-Type': 'text/plain' } })
 
-    // Look up device by serial number
-    const device = await prisma.device.findFirst({ where: { serial_no: sn } }).catch(() => null)
+    // Look up device by serial number. A failed query must reach the outer catch:
+    // treating it as "unregistered" would acknowledge punches we never saved.
+    const device = await prisma.device.findFirst({ where: { serial_no: sn } })
 
     // Update heartbeat regardless
     if (device) {
@@ -72,8 +78,14 @@ export async function POST(req: NextRequest) {
         data:  { last_heartbeat: new Date(), status: 'online' },
       }).catch(() => {})
     } else {
-      // Serial not registered — log and acknowledge so device doesn't retry-storm
       console.warn(`[iclock/cdata] Unregistered device SN: ${sn} — add serial in Settings → Biometric Devices`)
+      // Refuse punches so the device keeps them until its serial is registered.
+      if (table === 'ATTLOG' && data.trim()) {
+        return new Response('ERROR: device not registered', {
+          status: 503,
+          headers: { 'Content-Type': 'text/plain', 'Retry-After': '30' },
+        })
+      }
       return new Response('OK: 0', { status: 200, headers: { 'Content-Type': 'text/plain' } })
     }
 
@@ -125,7 +137,9 @@ export async function POST(req: NextRequest) {
     })
   } catch (err) {
     console.error('/iclock/cdata error:', err)
-    // Always return OK — device must not get stuck in retry loop
-    return new Response('OK: 0', { status: 200, headers: { 'Content-Type': 'text/plain' } })
+    return new Response('ERROR: punches not saved, retry later', {
+      status: 503,
+      headers: { 'Content-Type': 'text/plain', 'Retry-After': '30' },
+    })
   }
 }

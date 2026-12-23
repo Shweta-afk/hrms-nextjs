@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
-import { processPunch } from '@/lib/punch-processor'
+import { processPunch, isRetryableSaveError } from '@/lib/punch-processor'
 
 /**
  * ZKTeco PUSH API receiver.
@@ -19,7 +19,8 @@ import { processPunch } from '@/lib/punch-processor'
  *   [4] work_code
  *   [5] reserved
  *
- * Device expects response: {"ret":1} on success.
+ * Device expects response: {"ret":1} on success. That tells it the punches are
+ * safe, so any failure to save returns 503 and the device sends them again.
  * Respond in <500ms — devices time-out and retry aggressively.
  */
 
@@ -123,6 +124,7 @@ export async function POST(
     // Each line in data is one punch record (separated by \r\n or \n)
     const lines = data.split(/\r?\n/).filter((l) => l.trim())
 
+    let retryableError: unknown = null
     let processed = 0
     let skipped   = 0
 
@@ -151,10 +153,14 @@ export async function POST(
         })
         if (result.skipped) skipped++
         else processed++
-      } catch {
+      } catch (err) {
+        if (isRetryableSaveError(err)) retryableError ??= err
         skipped++
       }
     }
+
+    // Thrown only after every line was attempted, so one failure doesn't block the rest.
+    if (retryableError) throw retryableError
 
     // Increment total punch counter
     if (processed > 0) {
@@ -168,7 +174,6 @@ export async function POST(
     return NextResponse.json({ ret: 1 })
   } catch (error) {
     console.error('device-push error:', error)
-    // Return ret:1 anyway so device doesn't retry storm
-    return NextResponse.json({ ret: 1 })
+    return NextResponse.json({ ret: -1 }, { status: 503, headers: { 'Retry-After': '30' } })
   }
 }

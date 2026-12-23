@@ -22,6 +22,7 @@ const API_PUBLIC = [
   '/api/auth',
   '/api/attendance/device-push', // ZKTeco device PUSH — identified by push_token in URL
   '/iclock',                      // ZKTeco/ESSL ADMS standard endpoint (AiFace Magnum, F18, etc.)
+  '/api/devices/sync-report',     // ZK Bridge sync results — identified by device serial, counts only
   '/api/admin/run-migrations',   // One-shot migration — protected by MIGRATION_SECRET header
 ]
 

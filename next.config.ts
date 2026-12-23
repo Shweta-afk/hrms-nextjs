@@ -98,6 +98,14 @@ const nextConfig: NextConfig = {
     formats: ["image/avif", "image/webp"],
   },
 
+  // ESSL firmware calls the ADMS endpoints with an .aspx suffix.
+  async rewrites() {
+    return [
+      { source: "/iclock/cdata.aspx", destination: "/iclock/cdata" },
+      { source: "/iclock/getrequest.aspx", destination: "/iclock/getrequest" },
+    ];
+  },
+
   async headers() {
     return [
       // Security headers on every route

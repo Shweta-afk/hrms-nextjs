@@ -5,6 +5,7 @@
  *           first_in/last_out recalculation, late detection.
  */
 
+import { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
 import { notifyLateArrival } from '@/lib/notifications'
 import { istDateOnly } from '@/lib/ist-date'
@@ -152,12 +153,30 @@ export function statusCalc(
   return isLate ? 'late' : 'present'
 }
 
+/** Store the raw punch, reusing the existing row when a device re-sends one. */
+async function savePunchLog(input: PunchInput, processed: boolean): Promise<{ id: string }> {
+  const { org_id, device_id, emp_code, punch_time, direction, raw_data } = input
+  const stored = await prisma.punchLog.findFirst({
+    where: { org_id, device_id, emp_code, punch_time },
+    select: { id: true, processed: true },
+  })
+  if (!stored) {
+    return prisma.punchLog.create({
+      data: { org_id, device_id, emp_code, punch_time, direction, raw_data, processed },
+    })
+  }
+  if (processed && !stored.processed) {
+    await prisma.punchLog.update({ where: { id: stored.id }, data: { processed: true } })
+  }
+  return stored
+}
+
 /**
  * Process a single punch: save PunchLog + upsert AttendanceRecord.
  * Safe to call concurrently — uses upsert semantics throughout.
  */
 export async function processPunch(input: PunchInput): Promise<PunchResult> {
-  const { org_id, device_id, device_name, emp_code, punch_time, direction, raw_data } = input
+  const { org_id, device_id, device_name, emp_code, punch_time } = input
 
   // Load org shift settings (cached 1 min)
   const shiftSettings = await getShiftSettings(org_id)
@@ -173,9 +192,7 @@ export async function processPunch(input: PunchInput): Promise<PunchResult> {
 
   if (!employee) {
     // Still persist the raw punch so it can be replayed after the employee is added
-    const log = await prisma.punchLog.create({
-      data: { org_id, device_id, emp_code, punch_time, direction, raw_data, processed: false },
-    })
+    const log = await savePunchLog(input, false)
     return {
       punch_log_id: log.id,
       attendance_record_id: null,
@@ -186,9 +203,7 @@ export async function processPunch(input: PunchInput): Promise<PunchResult> {
   }
 
   // Persist the punch log (processed = true because we will create the record)
-  const log = await prisma.punchLog.create({
-    data: { org_id, device_id, emp_code, punch_time, direction, raw_data, processed: true },
-  })
+  const log = await savePunchLog(input, true)
 
   const recordDate = dateOnly(punch_time)
 
@@ -302,16 +317,35 @@ export async function processPunches(inputs: PunchInput[]): Promise<{
   return { processed, skipped, errors }
 }
 
+/** Prisma codes that mean the row itself is bad, so sending it again cannot help. */
+const BAD_DATA_CODES = new Set([
+  'P2000', 'P2002', 'P2003', 'P2005', 'P2006', 'P2007', 'P2011', 'P2012', 'P2019', 'P2020', 'P2023', 'P2033',
+])
+
 /**
- * High-performance bulk processor — processes a batch of punches in 4 DB
- * round-trips instead of 4 × N.
+ * Could the same punches succeed later? True for anything not known to be bad
+ * data (database down, wrong password, pool timeout, missing migration), so an
+ * unrecognised failure is retried rather than silently dropped.
+ */
+export function isRetryableSaveError(err: unknown): boolean {
+  if (err instanceof Prisma.PrismaClientValidationError) return false
+  if (err instanceof Prisma.PrismaClientKnownRequestError) return !BAD_DATA_CODES.has(err.code)
+  return true
+}
+
+/**
+ * High-performance bulk processor — processes a batch of punches in a few
+ * DB round-trips instead of 4 × N.
  *
  * 1. ONE query  — batch employee lookup by emp_code
- * 2. ONE insert — createMany punch logs
+ * 2. ONE query + ONE insert — createMany the punch logs not already stored
  * 3. ONE query  — load existing AttendanceRecords for affected employee+days
  * 4. U upserts  — one per unique employee+day  (U << N for typical batches)
  *
  * All inputs must belong to the same org_id.
+ *
+ * Throws if punches could not be saved but a retry may work. Re-sending the same
+ * batch is safe: stored logs are skipped and attendance upserts are idempotent.
  */
 export async function processPunchesBulk(inputs: PunchInput[]): Promise<{
   processed: number
@@ -343,8 +377,22 @@ export async function processPunchesBulk(inputs: PunchInput[]): Promise<{
   }
 
   // ── 2. Batch insert punch logs ──────────────────────────────────────────
+  // Skip punches already logged, so a device re-sending a batch adds no duplicates.
+  const punchKey = (p: { emp_code: string; punch_time: Date }) => `${p.emp_code}_${p.punch_time.getTime()}`
+  const times    = inputs.map(i => i.punch_time.getTime())
+  const stored   = await prisma.punchLog.findMany({
+    where: {
+      org_id,
+      device_id:  inputs[0].device_id,
+      emp_code:   { in: empCodes },
+      punch_time: { gte: new Date(Math.min(...times)), lte: new Date(Math.max(...times)) },
+    },
+    select: { emp_code: true, punch_time: true },
+  })
+  const storedKeys = new Set(stored.map(punchKey))
+
   await prisma.punchLog.createMany({
-    data: inputs.map(i => ({
+    data: inputs.filter(i => !storedKeys.has(punchKey(i))).map(i => ({
       org_id:     i.org_id,
       device_id:  i.device_id,
       emp_code:   i.emp_code,
@@ -353,7 +401,10 @@ export async function processPunchesBulk(inputs: PunchInput[]): Promise<{
       raw_data:   i.raw_data ?? null,
       processed:  empMap.has(i.emp_code),
     })),
-  }).catch(() => {}) // non-fatal if some logs already exist
+  }).catch(err => {
+    if (isRetryableSaveError(err)) throw err
+    console.error('[punch-processor] punch logs rejected:', err)
+  })
 
   // ── 3. Group matched inputs by employee + date ──────────────────────────
   type DayData = {
@@ -440,6 +491,7 @@ export async function processPunchesBulk(inputs: PunchInput[]): Promise<{
   }
 
   // ── 5. Upsert one record per unique employee+day ────────────────────────
+  let retryableError: unknown = null
   for (const d of dayMap.values()) {
     try {
       const { isLate, lateByMinutes } = d.firstIn
@@ -487,10 +539,14 @@ export async function processPunchesBulk(inputs: PunchInput[]): Promise<{
         },
       })
     } catch (err) {
+      if (isRetryableSaveError(err)) retryableError ??= err
       skipped++
       errors.push(`${d.employee_id} @ ${d.date.toISOString()}: ${String(err)}`)
     }
   }
+
+  // Thrown only after every day was attempted, so one failure doesn't block the rest.
+  if (retryableError) throw retryableError
 
   const processed = inputs.length - skipped
   return { processed, skipped, errors }
